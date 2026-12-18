@@ -1,10 +1,10 @@
 "use client";
 
 import { cn } from "@/lib/utils";
-import { User, Shield, Bell, ChevronDown, MessageSquare } from "lucide-react";
+import { User, Shield, Bell, ChevronDown, MessageSquare, Lock } from "lucide-react";
 import { useState } from "react";
 
-export type SettingsTab = "profile" | "security" | "notifications" | "feedback";
+export type SettingsTab = "profile" | "security" | "notifications" | "privacy" | "feedback";
 
 interface NavItem {
   id: SettingsTab;
@@ -31,6 +31,12 @@ const NAV_ITEMS: NavItem[] = [
     label: "Notifications",
     icon: <Bell className="h-4 w-4" />,
     description: "Alerts & preferences",
+  },
+  {
+    id: "privacy",
+    label: "Privacy",
+    icon: <Lock className="h-4 w-4" />,
+    description: "Analytics & visibility",
   },
   {
     id: "feedback",

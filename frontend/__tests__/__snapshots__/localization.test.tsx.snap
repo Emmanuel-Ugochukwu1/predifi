@@ -1,0 +1,584 @@
+// Jest Snapshot v1, https://goo.gl/fbAQLP
+
+exports[`RTL locale snapshots renders pool card in RTL locale ar: pool-card-rtl-ar 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      نشط
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`RTL locale snapshots renders pool card in RTL locale he: pool-card-rtl-he 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      פעיל
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`RTL locale snapshots renders transaction row in RTL locale ar: transaction-row-rtl-ar 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      إيداع
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`RTL locale snapshots renders transaction row in RTL locale he: transaction-row-rtl-he 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      הפקדה
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders pool card with long text for locale de: pool-card-long-de 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktiv
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders pool card with long text for locale fi: pool-card-long-fi 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktiivinen
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders pool card with long text for locale hu: pool-card-long-hu 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktív
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders transaction row with long text for locale de: transaction-row-long-de 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Einzahlung
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders transaction row with long text for locale fi: transaction-row-long-fi 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Talletus
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`long-text locale snapshots renders transaction row with long text for locale hu: transaction-row-long-hu 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Befizetés
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale ar: pool-card-ar 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      نشط
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale de: pool-card-de 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktiv
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale en: pool-card-en 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Active
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale fi: pool-card-fi 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktiivinen
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale he: pool-card-he 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      פעיל
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`pool copy snapshots renders pool card for locale hu: pool-card-hu 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="pool-card"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="pool-id"
+    >
+      GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+    </span>
+    <span
+      data-testid="total-liquidity"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="pool-status"
+    >
+      Aktív
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale ar: transaction-row-ar 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      إيداع
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale de: transaction-row-de 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Einzahlung
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale en: transaction-row-en 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Deposit
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale fi: transaction-row-fi 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Talletus
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale he: transaction-row-he 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      הפקדה
+    </span>
+  </div>
+</DocumentFragment>
+`;
+
+exports[`transaction copy snapshots renders transaction row for locale hu: transaction-row-hu 1`] = `
+<DocumentFragment>
+  <div
+    data-testid="transaction-row"
+  >
+    <span
+      data-testid="contract-id"
+    >
+      CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+    </span>
+    <span
+      data-testid="amount"
+    >
+      1234567.8901234
+    </span>
+    <span
+      data-testid="transaction-type"
+    >
+      Befizetés
+    </span>
+  </div>
+</DocumentFragment>
+`;
