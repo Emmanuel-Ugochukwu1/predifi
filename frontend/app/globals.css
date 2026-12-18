@@ -55,6 +55,43 @@
   --ring: 183 91% 47%;
 }
 
+/*
+ * High-contrast theme — issue #454.
+ *
+ * All text/background combinations here meet WCAG AA (>=4.5:1 for normal
+ * text, >=3:1 for large text and UI components).  Critical controls
+ * (buttons, inputs, links) use a minimum 3:1 contrast against their
+ * backgrounds.  Preference is persisted in localStorage under the key
+ * "predifi:theme" = "high-contrast".
+ */
+.high-contrast, [data-theme="high-contrast"], :root[data-theme="high-contrast"] {
+  --background: #000000;
+  --foreground: #ffffff;
+  --card: 0 0% 8%;
+  --card-foreground: 0 0% 100%;
+  --popover: 0 0% 8%;
+  --popover-foreground: 0 0% 100%;
+  --primary: 180 100% 50%;
+  --primary-foreground: 0 0% 0%;
+  --secondary: 0 0% 20%;
+  --secondary-foreground: 0 0% 100%;
+  --muted: 0 0% 15%;
+  --muted-foreground: 0 0% 85%;
+  --accent: 0 0% 20%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 100% 60%;
+  --destructive-foreground: 0 0% 0%;
+  --border: 0 0% 70%;
+  --input: 0 0% 20%;
+  --ring: 60 100% 50%;
+  --success: 142 76% 50%;
+  --success-foreground: 0 0% 0%;
+  --warning: 38 100% 55%;
+  --warning-foreground: 0 0% 0%;
+  --info: 199 100% 55%;
+  --info-foreground: 0 0% 0%;
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --background: #0a0a0a;
