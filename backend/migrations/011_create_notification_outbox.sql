@@ -7,7 +7,7 @@
 -- failure state is reached.
 
 CREATE TABLE IF NOT EXISTS notification_outbox (
-    id                BIGSERIALL PRIMARY KEY,
+    id                BIGSERIAL   PRIMARY KEY,
     -- Delivery payload: the notification intent to persist into `notifications`.
     user_address      TEXT        NOT NULL,
     notif_type         TEXT        NOT NULL,
