@@ -1,7 +1,7 @@
 //! Deterministic property-test harness for the PrediFi SQL migrations.
 //!
 //! The suite in `tests/` reproduces each supported prior-release schema from
-//! `backend/migrations/baselines/`, seeds it with a generated dataset, applies
+//! `backend/migration-property-tests/baselines/`, seeds it with a generated dataset, applies
 //! every remaining migration, and asserts that:
 //!
 //! - the upgraded schema is identical to a fresh apply of all migrations;
@@ -58,7 +58,7 @@ pub fn migrations_dir() -> PathBuf {
 }
 
 pub fn baselines_dir() -> PathBuf {
-    migrations_dir().join("baselines")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("baselines")
 }
 
 impl Baseline {

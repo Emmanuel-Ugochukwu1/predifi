@@ -59,6 +59,7 @@ SENSITIVE_TOPICS = {
     ),
 }
 BACKFILL_PATTERN = re.compile(r"\bUPDATE\b[\s\S]*?\bSET\b", re.I)
+=======
 RECOVERY_SECTIONS = (
     "## Change",
     "## Compatible application versions",

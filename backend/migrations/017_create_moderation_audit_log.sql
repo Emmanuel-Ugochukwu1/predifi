@@ -26,7 +26,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- Append-only audit table.
 CREATE TABLE IF NOT EXISTS moderation_audit_log (
-    id                 BIGINT
+    id                 BIGSERIAL
                            GENERATED ALWAYS AS IDENTITY,
     stream_id           TEXT        NOT NULL,
     sequence_no         BIGINT      NOT NULL,
@@ -124,7 +124,7 @@ ON CONFLICT (from_state, to_state) DO NOTHING;
 -- that re-submits the same transition for the same subject is rejected
 -- rather than double-recorded.
 CREATE TABLE IF NOT EXISTS moderation_transitions (
-    id                 BIGINT
+    id                 BIGSERIAL
                            GENERATED ALWAYS AS IDENTITY,
     subject_type       TEXT        NOT NULL,
     subject_id         TEXT        NOT NULL,
@@ -300,7 +300,7 @@ CREATE TABLE IF NOT EXISTS moderation_stepup_proof (
 -- record_hash) so truncation of the tail is detectable. Heads are written
 -- by trusted operators / external monitoring and are themselves append-only.
 CREATE TABLE IF NOT EXISTS moderation_audit_head (
-    id                 BIGINT
+    id                 BIGSERIAL
                            GENERATED ALWAYS AS IDENTITY,
     stream_id           TEXT        NOT NULL,
     sequence_no         BIGINT      NOT NULL,

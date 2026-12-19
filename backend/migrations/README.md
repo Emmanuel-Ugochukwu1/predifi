@@ -174,7 +174,7 @@ be named `028_<description>.sql`.
 
 `backend/migration-property-tests/` reproduces each supported prior-release
 schema and verifies the forward upgrade against it. Baselines live in
-`baselines/`, one schema-only dump per release plus `manifest.json`, which lists
+`../migration-property-tests/baselines/`, one schema-only dump per release plus `manifest.json`, which lists
 the migration files each dump already represents.
 
 For every baseline the harness:
@@ -215,10 +215,10 @@ CI runs the same command in `.github/workflows/migration-property-tests.yml`.
 
    ```bash
    pg_dump --schema-only --no-owner --no-privileges --no-comments \
-     --no-tablespaces <database> > baselines/v<release>.sql
+     --no-tablespaces <database> > ../migration-property-tests/baselines/v<release>.sql
    ```
 
-3. Add an entry to `baselines/manifest.json` with the release name, dump
+3. Add an entry to `../migration-property-tests/baselines/manifest.json` with the release name, dump
    filename, the applied migration list, and whether amounts are already
    `NUMERIC(32, 7)`.
 4. Run the suite; it fails if the dump and the manifest disagree.

@@ -84,29 +84,14 @@ CREATE INDEX IF NOT EXISTS ix_portfolio_claim_reconciliation_status
 -- ---------------------------------------------------------------------------
 -- (b) Supporting indexes for exposure aggregation by (pool_id, outcome)
 -- ---------------------------------------------------------------------------
--- Group open positions per wallet by canonical market and outcome. The
--- `positions` relation is populated by the indexer projection, which can be
--- deployed after this migration, so the indexes are created only when it
--- already exists.
-DO $$
-BEGIN
-    IF to_regclass('public.positions') IS NOT NULL THEN
-        EXECUTE 'CREATE INDEX IF NOT EXISTS ix_positions_wallet_pool_outcome '
-                'ON positions (user_address, pool_id, outcome)';
+-- Group open positions per wallet by canonical market and outcome.
+CREATE INDEX IF NOT EXISTS ix_positions_wallet_pool_outcome
+    ON positions (user_address, pool_id, outcome);
 
-        IF EXISTS (
-            SELECT 1
-              FROM information_schema.columns
-             WHERE table_schema = 'public'
-               AND table_name = 'positions'
-               AND column_name = 'closed_at'
-        ) THEN
-            EXECUTE 'CREATE INDEX IF NOT EXISTS ix_positions_open_wallet_pool_outcome '
-                    'ON positions (user_address, pool_id, outcome) '
-                    'WHERE closed_at IS NULL';
-        END IF;
-    END IF;
-END $$;
+-- Filter to open positions only (partial index keeps it small).
+CREATE INDEX IF NOT EXISTS ix_positions_open_wallet_pool_outcome
+    ON positions (user_address, pool_id, outcome)
+    WHERE closed_at IS NULL;
 
 -- Predictions grouped by pool/outcome for exposure estimates.
 CREATE INDEX IF NOT EXISTS ix_predictions_pool_outcome
@@ -119,53 +104,84 @@ CREATE INDEX IF NOT EXISTS ix_predictions_wallet_pool_outcome
 -- (c) Claimable-rewards queue status on the existing claims table
 -- ---------------------------------------------------------------------------
 -- Additive columns only; defaults keep existing rows valid.
---
--- The `claims` relation is provisioned by the deployment that owns the claim
--- queue, so the changes below are guarded: they apply wherever the relation
--- exists and are skipped on databases that have not created it yet.
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS claim_status TEXT NOT NULL DEFAULT 'eligible';
+
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS simulation_error TEXT;
+
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS estimated_amount NUMERIC(38, 18);
+
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS claim_tx_hash TEXT;
+
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS last_simulated_at TIMESTAMPTZ;
+
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- Constrain status values without breaking existing data.
 DO $$
 BEGIN
-    IF to_regclass('public.claims') IS NULL THEN
-        RETURN;
-    END IF;
-
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS claim_status TEXT NOT NULL DEFAULT ''eligible''';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS simulation_error TEXT';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS estimated_amount NUMERIC(38, 18)';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS claim_tx_hash TEXT';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS last_simulated_at TIMESTAMPTZ';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS claim_deadline TIMESTAMPTZ';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS deadline_extension_count INTEGER NOT NULL DEFAULT 0';
-    EXECUTE 'ALTER TABLE claims ADD COLUMN IF NOT EXISTS residual_disposition TEXT NOT NULL DEFAULT ''none''';
-
-    -- Constrain status values without breaking existing data.
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'claims_claim_status_check'
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'claims_claim_status_check'
     ) THEN
-        EXECUTE 'ALTER TABLE claims ADD CONSTRAINT claims_claim_status_check '
-                'CHECK (claim_status IN (''eligible'', ''ineligible'', ''simulating'', ''simulation_failed'', ''claimed''))';
+        ALTER TABLE claims
+            ADD CONSTRAINT claims_claim_status_check
+            CHECK (claim_status IN ('eligible', 'ineligible', 'simulating', 'simulation_failed', 'claimed'));
     END IF;
+END
+$$;
 
+-- Queue lookup: eligible claims per wallet, ordered for bounded selection.
+CREATE INDEX IF NOT EXISTS ix_claims_wallet_status
+    ON claims (user_address, claim_status);
+
+CREATE INDEX IF NOT EXISTS ix_claims_status_updated
+    ON claims (claim_status, updated_at);
+
+-- Link a claim row to its reconciliation record.
+CREATE INDEX IF NOT EXISTS ix_claims_claim_tx
+    ON claims (claim_tx_hash)
+    WHERE claim_tx_hash IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- (d) Claim expiry and unclaimed-funds disposition (#410)
+-- ---------------------------------------------------------------------------
+-- Deadline after which a claim is no longer payable without an explicit
+-- governance extension. NULL means "no deadline recorded yet" (legacy rows).
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS claim_deadline TIMESTAMPTZ;
+
+-- Number of approved outage extensions applied to the deadline. Each
+-- extension is recorded separately in claim_deadline_extensions so the
+-- effective deadline is reproducible from the audit trail.
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS deadline_extension_count INTEGER NOT NULL DEFAULT 0;
+
+-- Disposition of funds that were never claimed before the deadline:
+--   none      -> nothing to sweep (claimed, or still within deadline)
+--   pending   -> expired and awaiting governance sweep decision
+--   swept     -> residual funds transferred per governance decision
+--   retained  -> governance decided to retain funds in the contract
+ALTER TABLE claims
+    ADD COLUMN IF NOT EXISTS residual_disposition TEXT NOT NULL DEFAULT 'none';
+
+DO $$
+BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'claims_residual_disposition_check'
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'claims_residual_disposition_check'
     ) THEN
-        EXECUTE 'ALTER TABLE claims ADD CONSTRAINT claims_residual_disposition_check '
-                'CHECK (residual_disposition IN (''none'', ''pending'', ''swept'', ''retained''))';
+        ALTER TABLE claims
+            ADD CONSTRAINT claims_residual_disposition_check
+            CHECK (residual_disposition IN ('none', 'pending', 'swept', 'retained'));
     END IF;
-
-    -- Queue lookup: eligible claims per wallet, ordered for bounded selection.
-    EXECUTE 'CREATE INDEX IF NOT EXISTS ix_claims_wallet_status '
-            'ON claims (user_address, claim_status)';
-    EXECUTE 'CREATE INDEX IF NOT EXISTS ix_claims_status_updated '
-            'ON claims (claim_status, updated_at)';
-    -- Link a claim row to its reconciliation record.
-    EXECUTE 'CREATE INDEX IF NOT EXISTS ix_claims_claim_tx '
-            'ON claims (claim_tx_hash) WHERE claim_tx_hash IS NOT NULL';
-    -- Sweep work queue: expired claims awaiting a governance disposition decision.
-    EXECUTE 'CREATE INDEX IF NOT EXISTS ix_claims_expired_residual '
-            'ON claims (claim_deadline, residual_disposition) '
-            'WHERE claim_deadline IS NOT NULL AND residual_disposition IN (''none'', ''pending'')';
 END
 $$;
 
@@ -194,6 +210,12 @@ CREATE TABLE IF NOT EXISTS claim_deadline_extensions (
 
 CREATE INDEX IF NOT EXISTS ix_claim_deadline_extensions_claim
     ON claim_deadline_extensions (network, contract_id, claim_id);
+
+-- Sweep work queue: expired claims awaiting a governance disposition decision.
+CREATE INDEX IF NOT EXISTS ix_claims_expired_residual
+    ON claims (claim_deadline, residual_disposition)
+    WHERE claim_deadline IS NOT NULL
+      AND residual_disposition IN ('none', 'pending');
 
 -- ---------------------------------------------------------------------------
 -- (e) Emergency-cancellation compensation records (#414)

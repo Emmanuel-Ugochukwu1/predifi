@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS market_categories (
 CREATE TABLE IF NOT EXISTS market_category_aliases (
     alias TEXT PRIMARY KEY,
     category_id TEXT NOT NULL REFERENCES market_categories(category_id),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NOT NULL DEFAULT NOW()
 );
 
 INSERT INTO market_categories (category_id, display_label, status)

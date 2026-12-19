@@ -31,10 +31,15 @@ ALTER TABLE pools
 ALTER TABLE predictions
     ADD COLUMN IF NOT EXISTS outcome_id TEXT;
 
--- Backfill predictions.outcome_id deterministically from the legacy positional
--- index. The canonical encoding is `outcome:<pool_id>:<outcome_index>`; this is
--- reproducible and collision-free for existing data. `pools` has no positional
--- outcome column, so its identifier is populated from projected events instead.
+-- Backfill pools.outcome_id deterministically from the legacy positional index.
+-- The canonical encoding is `outcome:<pool_id>:<outcome_index>`; this is
+-- reproducible and collision-free for existing data.
+UPDATE pools
+   SET outcome_id = 'outcome:' || pool_id::TEXT || ':' || outcome::TEXT
+ WHERE outcome_id IS NULL;
+
+-- Backfill predictions.outcome_id from the legacy positional index, matching
+-- the same canonical encoding used for pools.
 UPDATE predictions
    SET outcome_id = 'outcome:' || pool_id::TEXT || ':' || outcome::TEXT
  WHERE outcome_id IS NULL;

@@ -1,7 +1,7 @@
 # Migration property tests
 
 Deterministic upgrade tests for the backend SQL migrations. Every supported
-prior-release schema is reproduced from `backend/migrations/baselines/`, seeded
+prior-release schema is reproduced from `backend/migration-property-tests/baselines/`, seeded
 with generated data, upgraded with the remaining migrations, and compared with a
 fresh full apply.
 
@@ -83,10 +83,10 @@ backend/
 
    ```bash
    pg_dump --schema-only --no-owner --no-privileges --no-comments \
-     --no-tablespaces <database> > backend/migrations/baselines/v<release>.sql
+     --no-tablespaces <database> > backend/migration-property-tests/baselines/v<release>.sql
    ```
 
-3. Add the release to `backend/migrations/baselines/manifest.json`: dump
+3. Add the release to `backend/migration-property-tests/baselines/manifest.json`: dump
    filename, the migration files it already contains (in application order), and
    whether amounts are stored as `NUMERIC(32, 7)` (`numeric_amounts`) or `BIGINT`.
 4. Run the suite. A dump that does not match its declared migrations fails

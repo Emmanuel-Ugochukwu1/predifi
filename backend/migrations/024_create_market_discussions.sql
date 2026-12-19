@@ -228,6 +228,7 @@ CREATE TRIGGER market_discussion_comments_revision_trigger
     EXECUTE FUNCTION market_discussion_comments_record_revision();
 
 COMMIT;
+```
 
 -- Down migration (for round-trip tests):
 -- BEGIN;
