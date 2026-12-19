@@ -63,13 +63,13 @@ filename order and validates the resulting schema.
 ```text
 backend/
 ├── migrations/
-│   ├── *.sql                  # forward migrations
-│   └── baselines/
-│       ├── manifest.json      # supported releases and their migration lists
-│       ├── v0.1.0.sql         # schema-only dump of the v0.1.0 release
-│       ├── v0.2.0.sql
-│       └── v0.3.0.sql
+│   └── *.sql                  # forward migrations
 └── migration-property-tests/
+    ├── baselines/
+    │   ├── manifest.json      # supported releases and their migration lists
+    │   ├── v0.1.0.sql         # schema-only dump of the v0.1.0 release
+    │   ├── v0.2.0.sql
+    │   └── v0.3.0.sql
     ├── src/lib.rs             # database helpers, fingerprints, invariants
     ├── tests/baselines.rs     # deterministic baseline/upgrade checks
     ├── tests/properties.rs    # proptest-driven upgrade checks
