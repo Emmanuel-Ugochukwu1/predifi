@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::config::RuntimeConfigManifest;
 use crate::redis_cache::RedisCache;
 
 /// Outcome of probing a single dependency.
@@ -80,6 +81,9 @@ pub struct ReadinessReport {
     pub ready: bool,
     pub db: DependencyHealth,
     pub redis: DependencyHealth,
+    /// Secret-free snapshot of the active runtime configuration: profile,
+    /// required integrations, feature gates, and optional-service degradation.
+    pub config: RuntimeConfigManifest,
 }
 
 /// Per-dependency probe timeouts.
@@ -145,14 +149,33 @@ pub struct ReadinessState {
     /// configuration so callers can tune the endpoint without touching code.
     #[allow(dead_code)]
     overall_timeout: Duration,
+    /// Secret-free runtime configuration manifest reported alongside probes.
+    config: RuntimeConfigManifest,
 }
 
 impl ReadinessState {
     pub fn new(probes: DependencyProbes, timeouts: DependencyTimeouts, overall_timeout: Duration) -> Self {
+        Self::with_config(
+            probes,
+            timeouts,
+            overall_timeout,
+            RuntimeConfigManifest::from_env(),
+        )
+    }
+
+    /// Build readiness state with an explicit manifest (used by tests and by
+    /// callers that already resolved configuration at startup).
+    pub fn with_config(
+        probes: DependencyProbes,
+        timeouts: DependencyTimeouts,
+        overall_timeout: Duration,
+        config: RuntimeConfigManifest,
+    ) -> Self {
         Self {
             probes: Arc::new(probes),
             timeouts,
             overall_timeout,
+            config,
         }
     }
 
@@ -162,7 +185,17 @@ impl ReadinessState {
             self.probes.probe_redis(self.timeouts.redis),
         );
         let ready = db.status.is_healthy() && redis.status.is_healthy();
-        ReadinessReport { ready, db, redis }
+        let mut config = self.config.clone();
+        // Surface optional-service degradation explicitly: an optional
+        // dependency that is not configured or unreachable is reported in the
+        // manifest rather than silently ignored.
+        config.record_optional_degradation("redis", &redis);
+        ReadinessReport {
+            ready,
+            db,
+            redis,
+            config,
+        }
     }
 }
 
@@ -207,5 +240,55 @@ mod tests {
         assert!(!DependencyStatus::Unreachable.is_healthy());
         assert!(!DependencyStatus::NotConfigured.is_healthy());
         assert!(!DependencyStatus::Timeout.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn readiness_report_includes_secret_free_config_manifest() {
+        let probes = DependencyProbes::new(None, RedisCache::disabled());
+        let state = ReadinessState::with_config(
+            probes,
+            DependencyTimeouts::default(),
+            Duration::from_secs(5),
+            RuntimeConfigManifest::from_env(),
+        );
+        let report = state.probe().await;
+        let serialized = serde_json::to_string(&report).expect("report serializes");
+        let lower = serialized.to_lowercase();
+        for forbidden in [
+            "password",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "private_key",
+            "database_url",
+            "redis_url",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "readiness report leaked sensitive field `{forbidden}`: {serialized}"
+            );
+        }
+        assert!(!report.config.profile.is_empty());
+    }
+
+    #[tokio::test]
+    async fn degraded_optional_service_is_surfaced_explicitly() {
+        let probes = DependencyProbes::new(None, RedisCache::disabled());
+        let state = ReadinessState::with_config(
+            probes,
+            DependencyTimeouts::default(),
+            Duration::from_secs(5),
+            RuntimeConfigManifest::from_env(),
+        );
+        let report = state.probe().await;
+        assert_eq!(report.redis.status, DependencyStatus::NotConfigured);
+        let degraded = report
+            .config
+            .degraded_optional_services
+            .iter()
+            .find(|entry| entry.service == "redis")
+            .expect("redis degradation is reported in the manifest");
+        assert_eq!(degraded.status, "not_configured");
     }
 }

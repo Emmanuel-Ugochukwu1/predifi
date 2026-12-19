@@ -39,11 +39,20 @@ fn affected_cache_keys(event: &IndexedEvent) -> Vec<String> {
         IndexedEvent::PredictionCreated { market_id, .. }
         | IndexedEvent::MarketResolved { market_id, .. }
         | IndexedEvent::MarketCancelled { market_id, .. }
-        | IndexedEvent::MarketMetadataUpdated { market_id, .. } => {
+        | IndexedEvent::MarketMetadataUpdated { market_id, .. }
+        | IndexedEvent::OutcomeRegistered { market_id, .. }
+        | IndexedEvent::OutcomeResolved { market_id, .. }
+        | IndexedEvent::ClaimDeadlineSet { market_id, .. }
+        | IndexedEvent::ClaimDeadlineExtended { market_id, .. }
+        | IndexedEvent::ResidualFundsSwept { market_id, .. }
+        | IndexedEvent::EmergencyCancellationCompensated { market_id, .. } => {
             let mut keys = vec![market_detail_key(market_id)];
             keys.extend(market_list_keys(market_id));
             keys
         }
+        // Capability registry events describe the deployed contract surface,
+        // not any single market view, so they invalidate no market cache keys.
+        IndexedEvent::CapabilityRegistryPublished { .. } => Vec::new(),
     }
 }
 
@@ -88,7 +97,14 @@ fn event_network(event: &IndexedEvent) -> &'static str {
         IndexedEvent::PredictionCreated { .. }
         | IndexedEvent::MarketResolved { .. }
         | IndexedEvent::MarketCancelled { .. }
-        | IndexedEvent::MarketMetadataUpdated { .. } => "default",
+        | IndexedEvent::MarketMetadataUpdated { .. }
+        | IndexedEvent::OutcomeRegistered { .. }
+        | IndexedEvent::OutcomeResolved { .. }
+        | IndexedEvent::ClaimDeadlineSet { .. }
+        | IndexedEvent::ClaimDeadlineExtended { .. }
+        | IndexedEvent::ResidualFundsSwept { .. }
+        | IndexedEvent::EmergencyCancellationCompensated { .. }
+        | IndexedEvent::CapabilityRegistryPublished { .. } => "default",
     }
 }
 
@@ -241,11 +257,97 @@ mod contract_tests {
             market_resolved("m4"),
             market_cancelled("m4"),
             market_metadata_updated("m4"),
+            IndexedEvent::OutcomeRegistered {
+                market_id: "m4".to_string(),
+                outcome_id: "outcome-1".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::OutcomeResolved {
+                market_id: "m4".to_string(),
+                outcome_id: "outcome-1".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::ClaimDeadlineSet {
+                market_id: "m4".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::ClaimDeadlineExtended {
+                market_id: "m4".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::ResidualFundsSwept {
+                market_id: "m4".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::EmergencyCancellationCompensated {
+                market_id: "m4".to_string(),
+                ..Default::default()
+            },
         ] {
             assert!(
                 !affected_cache_keys(&event).is_empty(),
                 "every indexed event must invalidate at least one view"
             );
         }
+    }
+
+    /// Outcome events are keyed by stable semantic identifiers, so two
+    /// outcomes of the same market must project to distinct cache keys and
+    /// must not depend on positional indexes.
+    #[test]
+    fn outcome_events_use_semantic_identifiers() {
+        let first = IndexedEvent::OutcomeResolved {
+            market_id: "m5".to_string(),
+            outcome_id: "yes".to_string(),
+            ..Default::default()
+        };
+        let second = IndexedEvent::OutcomeResolved {
+            market_id: "m5".to_string(),
+            outcome_id: "no".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(affected_cache_keys(&first), affected_cache_keys(&second));
+        assert!(affected_cache_keys(&first).contains(&market_detail_key("m5")));
+    }
+
+    /// Claim deadline, extension, residual sweep, and emergency cancellation
+    /// compensation all change claimable balances, so they must invalidate the
+    /// market detail and list views.
+    #[test]
+    fn claim_and_compensation_events_invalidate_views() {
+        for event in [
+            IndexedEvent::ClaimDeadlineSet {
+                market_id: "m6".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::ClaimDeadlineExtended {
+                market_id: "m6".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::ResidualFundsSwept {
+                market_id: "m6".to_string(),
+                ..Default::default()
+            },
+            IndexedEvent::EmergencyCancellationCompensated {
+                market_id: "m6".to_string(),
+                ..Default::default()
+            },
+        ] {
+            let keys = affected_cache_keys(&event);
+            assert!(keys.contains(&market_detail_key("m6")));
+            for list_key in market_list_keys("m6") {
+                assert!(keys.contains(&list_key));
+            }
+        }
+    }
+
+    /// Capability registry events describe the deployed contract surface and
+    /// must not invalidate any market view.
+    #[test]
+    fn capability_registry_events_do_not_invalidate_market_views() {
+        let event = IndexedEvent::CapabilityRegistryPublished {
+            ..Default::default()
+        };
+        assert!(affected_cache_keys(&event).is_empty());
     }
 }

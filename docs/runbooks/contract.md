@@ -17,6 +17,364 @@ That RFC is the normative reference for LP behaviour; implementation approval
 requires contract maintainer review and passing conservation property tests as
 described there.
 
+Protocol design documents (approved designs for the issues below; each is the
+normative reference for its area and includes reproducible validation commands):
+
+- [409 — Stable semantic outcome identifiers](409-outcome-identifiers.md)
+  (`OutcomeId` newtype, canonical encoding, uniqueness, event payloads, backfill
+  migration).
+- [410 — Claim expiry and unclaimed-funds disposition](410-claim-expiry.md)
+  (claim deadline, outage extensions, residual-fund sink, conservation proof).
+- [414 — Emergency cancellation compensation](414-emergency-cancel-compensation.md)
+  (compensation matrix and atomic escrow conservation proof).
+- [416 — Contract capability registry](416-capability-registry.md)
+  (versioned registry schema, artifact-hash mismatch rejection, compatibility
+  policy).
+
+Creator bonds, per-market protocol revenue accounting, and end-to-end request
+deadlines are specified in
+[RFC 0002: Creator Bonds, Revenue Attribution, and Request Deadlines](../rfcs/0002-creator-bonds-revenue-and-deadlines.md).
+That RFC is the normative reference for bond lifecycle, revenue reconciliation,
+and deadline semantics; implementation approval requires contract maintainer
+review and passing the invariant tests described there.
+
+---
+
+## Protocol Change Gates
+
+The following protocol changes are gated on an approved design and on
+reproducible validation evidence attached to the pull request. None of them
+authorise a change to deployed authority or a live-network deployment as part
+of routine validation.
+
+### #403 — Threshold multisignature control for protocol administration
+
+**Status:** design-gated. Single-key control of high-impact administrative
+actions (upgrade, pause/unpause, parameter changes, treasury and fee
+configuration) is replaced by a reviewed threshold model only after the design
+below is approved.
+
+**Affected boundaries:** contract admin authority and its storage keys, the
+contract interface for admin entry points, the backend's admin/operator tooling,
+and the deployment scripts that set the admin address.
+
+**Design requirements (must be captured before implementation):**
+
+- **Enrollment:** how signers are added, the initial threshold, the minimum
+  signer count, and the quorum rule (e.g. `m` of `n`). Enrollment must be an
+  explicit, auditable contract call, not an implicit side effect of deployment.
+- **Rotation:** how a signer is removed or replaced, how the threshold is
+  changed, and the invariant that rotation cannot transiently drop the effective
+  quorum below the approved minimum.
+- **Emergency recovery:** the documented path when signers are lost or
+  compromised, including who may invoke it, what it can do, and how it is
+  logged and reviewed after the fact.
+- **Compatibility gate:** the versioned rollout plan — how the contract
+  interface change is proposed, reviewed, and deployed alongside the backend,
+  and how the previous single-key authority is retired without a window in
+  which neither model is authoritative.
+
+**Validation evidence required in the PR:**
+
+- Unit and integration tests covering enrollment, rotation, threshold changes,
+  and emergency recovery, including the negative cases (below-threshold
+  approvals rejected, duplicate signers rejected, rotation that would violate
+  the minimum quorum rejected).
+- A reproducible local run (e.g. `cargo test` for the contract crate plus the
+  backend contract test suite) with the exact commands and their output
+  recorded in the PR description.
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
+### #404 — Bonded oracle participation and slashing economics
+
+**Status:** design-gated. Oracle participation remains opt-in; no bond is
+required until the design is approved and a migration plan is reviewed.
+
+**Affected boundaries:** oracle registration and stake accounting in contract
+storage, the resolution path that consumes oracle reports, the backend's oracle
+indexing and reporting, and operator documentation for running an oracle.
+
+**Design requirements (must be captured before implementation):**
+
+- **Opt-in bond model:** bond asset, minimum bond size, lock and unbonding
+  periods, and how a bonded oracle differs from an unbonded one in the
+  resolution path.
+- **Objective fault criteria:** the deterministic, on-chain-checkable
+  conditions that constitute a slashable fault (e.g. conflicting reports for
+  the same market, a report that contradicts settled on-chain state, missed
+  reporting deadlines). Subjective judgements must not be slashable.
+- **Evidence:** what is recorded on-chain to support a slash, how long it is
+  retained, and how a third party can verify it from chain state alone.
+- **Appeal rights:** who may appeal, the window, the authority that decides,
+  and the guarantee that funds are not irreversibly moved before the appeal
+  window closes.
+- **Accounting invariants:** conservation of bonded funds across
+  bond/slash/unbond, no double-slash of the same fault, and that slashed funds
+  have a defined destination.
+- **Migration plan:** how existing unbonded oracles transition, whether
+  participation is grandfathered, and the versioned rollout.
+
+**Validation evidence required in the PR:**
+
+- Property tests for the accounting invariants (conservation, no double-slash,
+  appeal-window protection) and unit tests for each fault criterion, including
+  the case where a report is correct but late.
+- A reproducible local run of the contract and backend test suites, with
+  commands and output recorded in the PR description.
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
+### #411 — Deterministic contract-side settlement quote view
+
+**Status:** implementation-ready once the parity tests below exist.
+
+**Affected boundaries:** a new read-only contract view (quote) entry point, the
+settlement/claim code path it must share, and any backend or frontend caller
+that displays an estimate.
+
+**Requirements:**
+
+- The quote view is **read-only** and has no state-mutating side effects.
+- Fee computation, rounding, and eligibility checks in the quote must be
+  produced by the **same code path** as settlement, not a parallel
+  reimplementation. Any divergence is a bug.
+- The quote must be deterministic: identical inputs produce identical outputs
+  regardless of caller, ledger time within the same validity window, or
+  invocation order.
+- Eligibility semantics (e.g. already-claimed, expired, paused, insufficient
+  balance) must match the claim path exactly, including the error surfaced.
+
+**Parity guarantee and validation evidence required in the PR:**
+
+- A test that, for a matrix of inputs (including rounding boundaries, zero and
+  maximum amounts, and each ineligible state), asserts the quote output equals
+  the amount actually transferred by a successful claim, and that ineligible
+  inputs fail identically on both paths.
+- A reproducible local run of the contract test suite with the exact commands
+  and output recorded in the PR description.
+- Documentation of the quote entry point in the contract interface reference,
+  including that it is an estimate and that settlement remains authoritative.
+
+### #412 — Bounded token-decimals discovery
+
+**Status:** implementation-ready once the bounds and fallback behaviour below
+are tested.
+
+**Affected boundaries:** token metadata reads used for display, the backend's
+amount formatting, and any API field that renders a human-readable amount.
+
+**Requirements:**
+
+- Decimals are discovered from token metadata **only for display**. All
+  settlement, accounting, and storage continue to use integer base units and
+  must never depend on the discovered decimals value.
+- Metadata reads are **bounded**: a maximum decimals value, a maximum metadata
+  payload size, and a bounded number of retries/timeouts. Out-of-range or
+  malformed metadata is rejected rather than clamped silently.
+- **Missing metadata:** the system falls back to a documented default (or
+  renders base units with an explicit "unknown decimals" marker) and never
+  blocks settlement or claims.
+- **Changed metadata:** if a token's reported decimals change after
+  configuration, the change is detected and surfaced to operators; stored
+  base-unit amounts are unaffected and no historical amount is reinterpreted.
+- Amount safety is preserved: no floating-point arithmetic is introduced into
+  any settlement or accounting path.
+
+**Validation evidence required in the PR:**
+
+- Tests for: valid decimals, decimals at and beyond the configured bound,
+  missing metadata, metadata that changes between reads, and oversized
+  payloads — asserting that settlement amounts are byte-for-byte unchanged in
+  every case.
+- A reproducible local run of the backend and contract test suites with the
+  exact commands and output recorded in the PR description.
+- Operator documentation describing the fallback display behaviour and how a
+  metadata change is detected.
+
+### Reproducible validation commands
+
+Run from the repository root; record the exact commands and their output in
+the pull request description:
+
+```bash
+# Contract crate tests (threshold admin, oracle bond, quote parity, decimals bounds)
+cargo test --manifest-path contracts/Cargo.toml
+
+# Backend contract integration tests
+cargo test --manifest-path backend/Cargo.toml contract
+
+# Formatting and lint gates
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+```
+
+Evidence is not accepted if it was produced against a live network, if it
+includes production secrets, or if the commands above were not run on the
+commit under review.
+
+---
+
+## CreatorBondLifecycle
+
+**Owner:** contract-oncall · **Severity:** high
+
+**User impact:** A market creator's refundable bond is held, refunded, or
+forfeited incorrectly. Creators may see funds locked longer than expected, or
+markets may be published without the bond that backs them.
+
+**Model (see RFC 0002 for the normative rules):**
+- A creator posts a refundable bond when creating a market. The bond is held
+  by the contract, not by the backend, and is recorded per market ID.
+- **Refund** is the default outcome: the bond returns to the creator when the
+  market reaches a valid terminal state (resolved, or cancelled through the
+  normal admin path) within the lifecycle window.
+- **Forfeit** happens only on objectively verifiable outcomes, never on
+  subjective judgement:
+  1. the market is abandoned — it passes its resolution deadline with no
+     resolution submitted and no admin cancellation; or
+  2. the market is invalid — resolution is submitted with an invalid-market
+     outcome that the contract can verify against its own state.
+- Forfeited bonds are routed per RFC 0002 (treasury and/or LP compensation);
+  the routing is fixed at forfeit time and is auditable on-chain.
+
+**Appeals:**
+1. A creator may appeal a forfeit within the appeal window defined in RFC 0002
+   by submitting an on-chain appeal with the disputed market ID.
+2. Appeals are reviewed by the contract maintainers using the evidence
+   recorded on-chain (deadlines, resolution submissions, cancellation events).
+   Off-chain evidence is not accepted as a basis for reversing a forfeit.
+3. An upheld appeal returns the bond to the creator; a rejected appeal leaves
+   the forfeit in place. Both outcomes emit an event so the backend can
+   reconcile.
+
+**Abuse resistance:**
+- Bonds must be large enough to make spam markets uneconomic; the minimum is a
+  contract parameter, not a backend setting.
+- Bond amounts are per-market and immutable after creation, so a creator cannot
+  reduce exposure after publishing.
+- Forfeit triggers are derived only from contract state, so neither the backend
+  nor an admin can forfeit a bond arbitrarily.
+- Repeated abandonment by the same creator is visible on-chain and is the input
+  to any future rate-limiting design; do not add off-chain blacklists as a
+  mitigation.
+
+**Accessibility impact:** creators must fund a bond before publishing, which
+raises the cost of entry. Document the minimum bond and refund timeline in
+creator-facing material whenever the parameter changes.
+
+**Diagnosis:**
+1. Compare the market's bond record on-chain with the backend's view:
+   `GET /api/v1/pools/<id>` includes bond status when the backend is on a
+   compatible release.
+2. Check the market's resolution deadline and whether a resolution or
+   cancellation event exists after it.
+3. Check for appeal events on the market ID before assuming a forfeit is final.
+
+**Safe mitigation:**
+1. **Backend shows the wrong bond status:** roll back the backend release; do
+   not attempt to move funds.
+2. **Bond parameter misconfigured at deploy:** follow the contract change
+   workflow in the [maintainer handbook](../maintainer-handbook.md). Do not
+   change bond parameters on a live contract without maintainer approval.
+3. **Suspected incorrect forfeit:** open an appeal per the process above
+   rather than calling admin functions directly.
+
+**Verification:** For a sample of recently created markets, the on-chain bond
+record matches `GET /api/v1/pools/<id>`, and refund/forfeit events reconcile
+with treasury balances.
+
+**Rollback:** Restore the previous backend release or contract ID. Bond state
+is on-chain and is not rolled back by a backend deploy.
+
+**Escalation:** Page `@Web3Novalabs/maintainers` for any suspected incorrect
+forfeit or appeal dispute. Otherwise, not mitigated in 30 minutes → secondary
+contract-oncall and backend-oncall.
+
+---
+
+## PerMarketRevenueReconciliation
+
+**Owner:** contract-oncall · **Severity:** medium
+
+**User impact:** Protocol fees or referral allocations are attributed to the
+wrong market, or the per-market view does not match treasury totals. Users are
+not directly blocked, but revenue reporting and payouts become unauditable.
+
+**Model (see RFC 0002 for the normative rules):**
+- Every protocol fee and referral allocation is recorded against the
+  originating market ID at the point the contract moves the tokens.
+- The per-market view is derived from those records and must reconcile with
+  actual token movements and with treasury totals over the same window.
+- Reconciliation is a read-only operation; it never moves funds.
+
+**Diagnosis:**
+1. Compare the per-market totals for a window against treasury balance deltas
+   for the same window.
+2. Check for markets whose fees were recorded but whose token movement is
+   missing (or vice versa) — this indicates a partial failure or a backend
+   release that predates per-market attribution.
+3. Check whether the contract was upgraded mid-window; attribution records
+   before and after an upgrade may use different event shapes.
+
+**Safe mitigation:**
+1. **Attribution mismatch after a deploy:** roll back the backend release and
+   re-run reconciliation for the affected window.
+2. **Contract-side attribution bug:** do not adjust treasury balances manually.
+   Follow the contract change workflow in the
+   [maintainer handbook](../maintainer-handbook.md) for the forward fix.
+
+**Verification:** Per-market fee and referral totals for the window equal the
+treasury delta for the same window, and the reconciliation report is attached
+to the incident.
+
+**Rollback:** Restore the previous backend release; on-chain attribution
+records are immutable.
+
+**Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
+backend-oncall. Escalate to maintainers if treasury totals themselves are
+inconsistent.
+
+---
+
+## RequestDeadlinesInContractOperations
+
+**Owner:** contract-oncall · **Severity:** medium
+
+**User impact:** Contract reads and writes issued by the backend hang instead
+of failing fast, tying up request handlers and connection pools. Users see
+slow or stuck pages rather than a clear retryable error.
+
+**Model (see RFC 0002 for the normative rules):**
+- Each inbound request carries a deadline budget that is propagated to
+  Postgres, Redis, and Soroban RPC calls. When the budget expires, in-flight
+  work is cancelled and the caller receives a stable retryable error.
+- Deadline expiry is not a contract failure: the contract state is unchanged
+  and the operation can be retried safely.
+
+**Diagnosis:**
+1. Look for deadline-expiry errors in logs:
+   `{job="predifi", service="backend"} |~ "(?i)(deadline|budget|timeout)" | level="WARN"`
+2. Check whether expiries cluster on contract calls — that points at RPC
+   latency, not at the contract.
+3. Confirm the RPC provider's latency and error rate before assuming a
+   contract-side problem.
+
+**Safe mitigation:**
+1. **RPC latency:** switch `PREDIFI_STELLAR_RPC_URL` to the backup provider
+   and restart instances one at a time.
+2. **Deadline budget too tight for a known-slow call:** raise the budget via
+   configuration only after confirming the call is genuinely slow, and record
+   the change in the incident.
+
+**Verification:** Deadline-expiry rate returns to baseline and no request
+handlers remain stuck past their budget.
+
+**Rollback:** Restore the previous deadline configuration and restart.
+
+**Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
+backend-oncall.
+
 ---
 
 ## ContractInteractionFailures
@@ -65,3 +423,48 @@ before and after.
 the contract itself is misbehaving (unexpected state, failed invariant, paused
 without notice). Otherwise, not mitigated in 30 minutes → secondary
 contract-oncall and backend-oncall.
+
+---
+
+## CapabilityRegistryMismatch
+
+**Owner:** contract-oncall · **Severity:** high
+
+**User impact:** The backend refuses to serve pool, resolution, or claim data
+because the deployed contract's capability registry does not match the release
+artifact the backend was built against. Reads fail closed; no funds are at
+risk, but the app is unavailable for contract-backed views.
+
+**Dashboards & queries:**
+- Mismatches by reason: `sum by (reason) (rate(app_contract_capability_mismatch_total[5m]))`
+- Registry probe: `GET /api/v1/health` (includes `contract.capability_registry`).
+- Logs (Loki): `{job="predifi", service="backend"} |~ "(?i)(capability|registry|artifact)" | level="ERROR"`
+
+**Diagnosis:**
+1. Compare the `artifact_hash` reported by the contract with the hash embedded
+   in the running backend release (see
+   [416 — Contract capability registry](416-capability-registry.md)).
+2. Check whether the contract was upgraded without a matching backend release,
+   or the backend was rolled out ahead of the contract upgrade
+   ([`docs/contract-upgrade-procedure.md`](../contract-upgrade-procedure.md)).
+3. Check for a missing or unknown optional feature flag required by the backend
+   (`required_features` in the registry).
+
+**Safe mitigation:**
+1. **Backend ahead of contract:** roll back the backend to the release matching
+   the deployed contract's `artifact_hash`.
+2. **Contract ahead of backend:** roll forward the backend to the release
+   embedding the deployed contract's `artifact_hash`; do **not** downgrade the
+   contract without maintainer approval.
+3. Never bypass the mismatch check or disable registry validation in
+   production configuration.
+
+**Verification:** `app_contract_capability_mismatch_total` is flat for 10
+minutes and `GET /api/v1/health` reports `contract.capability_registry.status = "ok"`.
+
+**Rollback:** Restore the previous backend release (or contract ID
+configuration) and restart.
+
+**Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
+backend-oncall; page `@Web3Novalabs/maintainers` if the contract's registry
+entry points are missing or unreadable.

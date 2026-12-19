@@ -16,6 +16,10 @@ name = "predifi-seed"
 path = "src/bin/seed.rs"
 
 [[bin]]
+name = "config_docs"
+path = "src/bin/config_docs.rs"
+
+[[bin]]
 name = "predifi-openapi"
 path = "src/bin/openapi_export.rs"
 

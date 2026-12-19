@@ -730,9 +730,25 @@ impl ResilientRpcClient {
         params: Value,
         idempotency: Idempotency,
     ) -> Result<Value, RpcError> {
+        self.call_with_deadline(method, params, idempotency, self.policy.max_elapsed)
+            .await
+    }
+
+    /// Call `method` with an explicit idempotency and an overall request
+    /// budget. The effective deadline is the earlier of `budget` from now and
+    /// the policy's `max_elapsed`. Retries, per-attempt timeouts and backoff
+    /// sleeps are all clipped to the remaining budget, and abandoned attempts
+    /// are cancelled when the budget expires.
+    pub async fn call_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        idempotency: Idempotency,
+        budget: Duration,
+    ) -> Result<Value, RpcError> {
         let policy = self.policy;
         let start = self.clock.now();
-        let deadline = start + policy.max_elapsed;
+        let deadline = start + budget.min(policy.max_elapsed);
         let max_attempts = policy.max_attempts.max(1);
         let mut attempt: u32 = 0;
 
@@ -745,7 +761,15 @@ impl ResilientRpcClient {
 
             let permit = self.breaker.try_acquire(now)?;
             let timeout = policy.attempt_timeout.min(remaining);
-            let result = self.transport.send(method, &params, timeout).await;
+            let result = match tokio::time::timeout(
+                timeout,
+                self.transport.send(method, &params, timeout),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(RpcError::Timeout),
+            };
             let now = self.clock.now();
 
             let error = match result {
@@ -1151,10 +1175,25 @@ impl RpcQuotaManager {
         params: Value,
         priority: PriorityClass,
     ) -> Result<Value, RpcError> {
+        self.call_with_deadline(method, params, priority, self.policy.retry.max_elapsed)
+            .await
+    }
+
+    /// Call `method` with an explicit overall request budget. The effective
+    /// deadline is the earlier of `budget` from now and the policy's
+    /// `max_elapsed`; per-attempt timeouts, retries and backoff sleeps are
+    /// clipped to it and abandoned attempts are cancelled on expiry.
+    pub async fn call_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        priority: PriorityClass,
+        budget: Duration,
+    ) -> Result<Value, RpcError> {
         let idempotency = method_idempotency(method);
         let policy = self.policy.retry;
         let start = self.clock.now();
-        let deadline = start + policy.max_elapsed;
+        let deadline = start + budget.min(policy.max_elapsed);
         let max_attempts = policy.max_attempts.max(1);
         let mut attempt: u32 = 0;
         let mut last_error: Option<RpcError> = None;
@@ -1213,7 +1252,12 @@ impl RpcQuotaManager {
             };
 
             let timeout = policy.attempt_timeout.min(remaining);
-            let result = transport.send(method, &params, timeout).await;
+            let result = match tokio::time::timeout(timeout, transport.send(method, &params, timeout))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(RpcError::Timeout),
+            };
             let now = self.clock.now();
 
             match result {
@@ -1267,7 +1311,24 @@ impl RpcQuotaManager {
         params: Value,
         priority: PriorityClass,
     ) -> Result<Value, RpcError> {
-        let first = self.call(method, params.clone(), priority).await?;
+        self.call_consensus_with_deadline(method, params, priority, self.policy.retry.max_elapsed)
+            .await
+    }
+
+    /// [`Self::call_consensus`] with an explicit overall request budget shared
+    /// by both provider queries.
+    pub async fn call_consensus_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        priority: PriorityClass,
+        budget: Duration,
+    ) -> Result<Value, RpcError> {
+        let start = self.clock.now();
+        let deadline = start + budget.min(self.policy.retry.max_elapsed);
+        let first = self
+            .call_with_deadline(method, params.clone(), priority, budget)
+            .await?;
         let ordered = self.ordered_providers();
         let Some(second_url) = ordered.get(1).cloned() else {
             return Ok(first);
@@ -1276,11 +1337,21 @@ impl RpcQuotaManager {
             return Ok(first);
         };
         let now = self.clock.now();
+        let remaining = deadline.saturating_sub(now);
+        if remaining.is_zero() {
+            return Ok(first);
+        }
         if !self.try_take_token(&second_url, now) {
             return Ok(first);
         }
-        let timeout = self.policy.retry.attempt_timeout;
-        match transport.send(method, &params, timeout).await {
+        let timeout = self.policy.retry.attempt_timeout.min(remaining);
+        let result = match tokio::time::timeout(timeout, transport.send(method, &params, timeout))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(RpcError::Timeout),
+        };
+        match result {
             Ok(second) => {
                 self.record_outcome(&second_url, true);
                 if second == first {
@@ -1316,4 +1387,183 @@ pub fn shared_quota_manager(policy: NetworkPolicy) -> Arc<RpcQuotaManager> {
         map.entry(policy.network.clone())
             .or_insert_with(|| Arc::new(RpcQuotaManager::new(policy, Arc::new(SystemClock::default())))),
     )
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Transport that records the timeout it was given and then hangs until
+    /// cancelled, counting how many attempts were started.
+    struct HangingTransport {
+        calls: AtomicUsize,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+
+    impl HangingTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                timeouts: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RpcTransport for HangingTransport {
+        fn send<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: &'a Value,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<Value, RpcError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.timeouts.lock().unwrap().push(timeout);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Transport that always fails with a retryable connection error.
+    struct ConnectFailTransport {
+        calls: AtomicUsize,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+
+    impl ConnectFailTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                timeouts: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RpcTransport for ConnectFailTransport {
+        fn send<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: &'a Value,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<Value, RpcError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.timeouts.lock().unwrap().push(timeout);
+            Box::pin(std::future::ready(Err(RpcError::Connect("refused".into()))))
+        }
+    }
+
+    fn test_policy() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(400),
+            attempt_timeout: Duration::from_secs(5),
+            max_elapsed: Duration::from_secs(10),
+            jitter: false,
+        }
+    }
+
+    fn client(transport: Arc<dyn RpcTransport>, policy: RetryPolicy) -> ResilientRpcClient {
+        ResilientRpcClient::new(
+            transport,
+            Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
+            Arc::new(FakeClock::new()),
+            policy,
+        )
+        .with_seed(1)
+    }
+
+    #[tokio::test]
+    async fn attempt_timeout_is_clipped_to_request_budget() {
+        let transport = HangingTransport::new();
+        let client = client(transport.clone(), test_policy());
+
+        let err = client
+            .call_with_deadline("getHealth", Value::Null, Idempotency::Idempotent, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RpcError::Timeout);
+        assert_eq!(err.class(), ErrorClass::RetryableIfIdempotent);
+        let timeouts = transport.timeouts.lock().unwrap().clone();
+        assert_eq!(timeouts, vec![Duration::from_millis(250)]);
+    }
+
+    #[tokio::test]
+    async fn abandoned_attempt_is_cancelled_on_expiry() {
+        let transport = HangingTransport::new();
+        let client = client(transport.clone(), test_policy());
+
+        let err = client
+            .call_with_deadline("getHealth", Value::Null, Idempotency::Idempotent, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RpcError::Timeout);
+        // The hanging future was dropped rather than awaited forever.
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_respect_remaining_budget() {
+        let transport = ConnectFailTransport::new();
+        let client = client(transport.clone(), test_policy());
+
+        // Budget 250ms: attempt 1 at t=0, sleep 100ms, attempt 2 at t=100ms,
+        // next sleep (200ms) would exceed the deadline so we stop.
+        let err = client
+            .call_with_deadline("getHealth", Value::Null, Idempotency::Idempotent, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RpcError::Connect("refused".into()));
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        let timeouts = transport.timeouts.lock().unwrap().clone();
+        assert_eq!(timeouts[0], Duration::from_millis(250));
+        assert_eq!(timeouts[1], Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn zero_budget_returns_stable_deadline_error() {
+        let transport = ConnectFailTransport::new();
+        let client = client(transport.clone(), test_policy());
+
+        let err = client
+            .call_with_deadline("getHealth", Value::Null, Idempotency::Idempotent, Duration::ZERO)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RpcError::DeadlineExceeded);
+        assert_eq!(err.class(), ErrorClass::Permanent);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn quota_manager_propagates_budget_and_cancels() {
+        let transport = HangingTransport::new();
+        let policy = NetworkPolicy::new(
+            "testnet",
+            RequestBudget::new(100, 100),
+            vec!["https://a.example".to_string()],
+            test_policy(),
+        );
+        let manager = RpcQuotaManager::new(policy, Arc::new(FakeClock::new()))
+            .with_transport("https://a.example", transport.clone());
+
+        let err = manager
+            .call_with_deadline(
+                "getHealth",
+                Value::Null,
+                PriorityClass::Critical,
+                Duration::from_millis(75),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, RpcError::Timeout);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            transport.timeouts.lock().unwrap().clone(),
+            vec![Duration::from_millis(75)]
+        );
+    }
 }

@@ -45,6 +45,45 @@ export function LifecycleStatusHelp({
   const isUnknown = copy.isFallback === true;
   const visibleLabel = label ?? copy.label;
 
+  // Optional protocol-policy sections (claim expiry, outage extensions,
+  // residual-fund disposition, emergency-cancellation compensation). These are
+  // only rendered when the catalog provides copy for the current status, so
+  // existing statuses keep their current presentation.
+  const policySections = useMemo(
+    () =>
+      [
+        copy.claimExpiry && {
+          key: 'claim-expiry',
+          heading: copy.claimExpiry.heading,
+          body: copy.claimExpiry.body,
+        },
+        copy.outageExtension && {
+          key: 'outage-extension',
+          heading: copy.outageExtension.heading,
+          body: copy.outageExtension.body,
+        },
+        copy.residualFunds && {
+          key: 'residual-funds',
+          heading: copy.residualFunds.heading,
+          body: copy.residualFunds.body,
+        },
+        copy.emergencyCancellation && {
+          key: 'emergency-cancellation',
+          heading: copy.emergencyCancellation.heading,
+          body: copy.emergencyCancellation.body,
+        },
+      ].filter(
+        (section): section is { key: string; heading: string; body: string } =>
+          Boolean(section),
+      ),
+    [
+      copy.claimExpiry,
+      copy.outageExtension,
+      copy.residualFunds,
+      copy.emergencyCancellation,
+    ],
+  );
+
   // Announce status changes to assistive technology.
   const previousStatusRef = useRef<string | null>(null);
   useEffect(() => {
@@ -137,6 +176,20 @@ export function LifecycleStatusHelp({
               {copy.nextTransition}
             </span>
           </span>
+          {policySections.map((section) => (
+            <span
+              key={section.key}
+              className="lifecycle-status-help__section"
+              data-policy={section.key}
+            >
+              <span className="lifecycle-status-help__section-heading">
+                {section.heading}
+              </span>
+              <span className="lifecycle-status-help__section-body">
+                {section.body}
+              </span>
+            </span>
+          ))}
           <span className="lifecycle-status-help__section">
             <span className="lifecycle-status-help__section-heading">
               {copy.sourceHeading}

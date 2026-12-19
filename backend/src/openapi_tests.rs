@@ -297,3 +297,81 @@ fn lifecycle_fixture_decodes_to_expected_state_and_amount() {
         .expect("amount must decode as an integer in Rust");
     assert!(decoded > 0, "decoded amount must be positive");
 }
+
+/// Collect every property name documented anywhere in the component schemas.
+fn documented_property_names(spec: &Value) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(properties) = map.get("properties").and_then(Value::as_object) {
+                    out.extend(properties.keys().cloned());
+                }
+                for val in map.values() {
+                    walk(val, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+
+    let mut names = Vec::new();
+    walk(&spec["components"]["schemas"], &mut names);
+    names
+}
+
+/// Outcome identity must be semantic (`outcome_id`), not positional, and the
+/// claim-expiry, emergency-compensation, and capability-registry fields must be
+/// documented so generated clients can rely on them (#409, #410, #414, #416).
+#[test]
+fn protocol_extension_fields_are_documented() {
+    let spec = spec();
+    let names = documented_property_names(&spec);
+
+    let required = [
+        "outcome_id",
+        "claim_deadline",
+        "claim_expired",
+        "compensation",
+        "refund_amount",
+        "fee_amount",
+        "referral_amount",
+        "capabilities",
+        "contract_version",
+        "limits",
+    ];
+
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|field| !names.iter().any(|name| name == *field))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "spec must document protocol extension fields, missing: {missing:?}"
+    );
+}
+
+/// The capability registry endpoint must be routed and documented (#416).
+#[tokio::test]
+async fn capability_registry_endpoint_is_documented_and_routed() {
+    let spec = spec();
+    let paths = spec["paths"].as_object().expect("spec must have paths");
+
+    let registry_path = paths
+        .keys()
+        .find(|path| path.contains("capabilit"))
+        .expect("spec must document a capability registry endpoint");
+
+    let status = status_for("GET", &concrete_path(registry_path)).await;
+    assert_ne!(
+        status,
+        StatusCode::NOT_FOUND,
+        "capability registry endpoint {registry_path} must be routed"
+    );
+    assert_ne!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "capability registry endpoint {registry_path} must accept GET"
+    );
+}

@@ -18,6 +18,8 @@ pub struct PredictionHistoryRow {
     pub pool_name: String,
     pub pool_result: Option<String>,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub outcome_id: Option<String>,
     pub amount: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -182,6 +184,8 @@ pub struct UserPrediction {
     pub pool_total_stake: i64,
     pub pool_result: Option<String>,
     pub user_outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub user_outcome_id: Option<String>,
     pub user_amount: i64,
     pub prediction_created_at: DateTime<Utc>,
     pub is_winning_outcome: Option<bool>,
@@ -201,6 +205,8 @@ pub struct PortfolioLedgerEntryRow {
     pub pool_state: String,
     pub pool_result: Option<String>,
     pub user_outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub user_outcome_id: Option<String>,
     pub user_amount: i64,
     pub pool_total_stake: i64,
     pub tx_hash: Option<String>,
@@ -216,6 +222,8 @@ pub struct MarketPredictionRow {
     pub pool_id: i64,
     pub user_address: String,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub outcome_id: Option<String>,
     pub amount: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -270,7 +278,47 @@ pub struct PredictionPlacedEvent {
     pub pool_id: u64,
     pub user_address: String,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    ///
+    /// `None` only for legacy events emitted before outcome identifiers were
+    /// introduced; the indexer backfills these from the pool's outcome list.
+    pub outcome_id: Option<String>,
     pub amount: i64,
+}
+
+/// Canonical encoding of a market outcome identifier (#409).
+///
+/// Outcome identity is decoupled from positional indexes: the identifier is
+/// derived from the pool ID and the outcome's canonical label, so reordering
+/// or inserting outcomes never re-points existing predictions.
+///
+/// Encoding: `"{pool_id}:{label}"` where `label` is trimmed, lowercased, and
+/// has internal whitespace collapsed to single `_` separators. The encoding is
+/// deterministic and stable across clients and indexer restarts.
+pub fn encode_outcome_id(pool_id: i64, label: &str) -> String {
+    let normalized = label
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    format!("{pool_id}:{normalized}")
+}
+
+/// Resolve the canonical outcome identifier for a positional outcome index.
+///
+/// Returns `None` when the index is out of range or the label is empty, so
+/// callers can fall back to the legacy positional index without inventing an
+/// identifier.
+pub fn outcome_id_for_index(pool_id: i64, labels: &[String], outcome: i32) -> Option<String> {
+    if outcome < 0 {
+        return None;
+    }
+    let label = labels.get(outcome as usize)?;
+    if label.trim().is_empty() {
+        return None;
+    }
+    Some(encode_outcome_id(pool_id, label))
 }
 
 // ── Private row types ─────────────────────────────────────────────────────────
@@ -286,6 +334,7 @@ struct UserPredictionRow {
     pool_total_stake: i64,
     pool_result: Option<String>,
     user_outcome: i32,
+    user_outcome_id: Option<String>,
     user_amount: i64,
     prediction_created_at: DateTime<Utc>,
 }
@@ -411,6 +460,7 @@ pub async fn get_user_prediction_history(
             pl.name   AS pool_name,
             pl.result AS pool_result,
             p.outcome,
+            p.outcome_id,
             p.amount,
             p.created_at
         FROM predictions p
@@ -447,6 +497,7 @@ pub async fn get_user_predictions(
             pl.total_stake AS pool_total_stake,
             pl.result     AS pool_result,
             p.outcome     AS user_outcome,
+            p.outcome_id  AS user_outcome_id,
             p.amount      AS user_amount,
             p.created_at  AS prediction_created_at
         FROM predictions p
@@ -482,6 +533,7 @@ pub async fn get_user_predictions(
                 pool_total_stake: row.pool_total_stake,
                 pool_result: row.pool_result,
                 user_outcome: row.user_outcome,
+                user_outcome_id: row.user_outcome_id,
                 user_amount: row.user_amount,
                 prediction_created_at: row.prediction_created_at,
                 is_winning_outcome,
@@ -510,6 +562,7 @@ pub async fn get_portfolio_prediction_history(
             pl.name   AS pool_name,
             pl.result AS pool_result,
             p.outcome,
+            p.outcome_id,
             p.amount,
             p.created_at
         FROM predictions p
@@ -561,6 +614,7 @@ pub async fn get_portfolio_ledger_entries(
             pl.state       AS pool_state,
             pl.result      AS pool_result,
             p.outcome      AS user_outcome,
+            p.outcome_id   AS user_outcome_id,
             p.amount       AS user_amount,
             pl.total_stake AS pool_total_stake,
             p.tx_hash,
@@ -596,7 +650,7 @@ pub async fn get_market_predictions(
     let _timer = QueryTimer::start(QueryGroup::MarketPredictions);
     sqlx::query_as::<_, MarketPredictionRow>(
         r#"
-        SELECT id, pool_id, user_address, outcome, amount, created_at
+        SELECT id, pool_id, user_address, outcome, outcome_id, amount, created_at
         FROM predictions
         WHERE pool_id = $1
           AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
@@ -975,13 +1029,14 @@ pub async fn insert_prediction_from_event(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
-        INSERT INTO predictions (pool_id, user_address, outcome, amount)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO predictions (pool_id, user_address, outcome, outcome_id, amount)
+        VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(event.pool_id as i64)
     .bind(&event.user_address)
     .bind(event.outcome)
+    .bind(&event.outcome_id)
     .bind(event.amount)
     .execute(&mut **tx)
     .await?;
@@ -1006,6 +1061,87 @@ pub async fn insert_prediction_from_event_with_pool(
     insert_prediction_from_event(&mut tx, event).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// A prediction row that still needs its canonical `outcome_id` backfilled.
+#[derive(Debug, sqlx::FromRow)]
+pub struct OutcomeIdBackfillRow {
+    pub id: i64,
+    pub pool_id: i64,
+    pub outcome: i32,
+}
+
+/// Fetch predictions whose `outcome_id` is still `NULL`, oldest first.
+///
+/// Used by the migration/backfill job to populate canonical identifiers for
+/// rows written before #409. Bounded by `limit` so the job can run in batches
+/// without holding a long transaction.
+pub async fn get_predictions_missing_outcome_id(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<OutcomeIdBackfillRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    sqlx::query_as::<_, OutcomeIdBackfillRow>(
+        r#"
+        SELECT id, pool_id, outcome
+        FROM predictions
+        WHERE outcome_id IS NULL
+        ORDER BY id ASC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Backfill a single prediction's canonical `outcome_id`.
+///
+/// Returns the number of rows updated (0 when the row is already populated or
+/// no longer exists), so the caller can report progress deterministically.
+pub async fn set_prediction_outcome_id(
+    pool: &PgPool,
+    prediction_id: i64,
+    outcome_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    let result = sqlx::query(
+        r#"
+        UPDATE predictions
+        SET outcome_id = $2
+        WHERE id = $1 AND outcome_id IS NULL
+        "#,
+    )
+    .bind(prediction_id)
+    .bind(outcome_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Look up a prediction by its canonical outcome identifier within a pool.
+///
+/// Enforces the uniqueness invariant at the read boundary: at most one row is
+/// returned, and callers can detect duplicate identifiers by comparing counts.
+pub async fn get_prediction_by_outcome_id(
+    pool: &PgPool,
+    pool_id: i64,
+    outcome_id: &str,
+) -> Result<Option<MarketPredictionRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::MarketPredictions);
+    sqlx::query_as::<_, MarketPredictionRow>(
+        r#"
+        SELECT id, pool_id, user_address, outcome, outcome_id, amount, created_at
+        FROM predictions
+        WHERE pool_id = $1 AND outcome_id = $2
+        ORDER BY id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(pool_id)
+    .bind(outcome_id)
+    .fetch_optional(pool)
+    .await
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -1047,6 +1183,7 @@ mod tests {
                 pool_id: 1,
                 user_address: format!("G{id:055}"),
                 outcome: 0,
+                outcome_id: Some(encode_outcome_id(1, "yes")),
                 amount: 100,
                 created_at: Utc::now(),
             })
@@ -1112,6 +1249,7 @@ mod tests {
                 pool_state: "settled".to_string(),
                 pool_result: Some("0".to_string()),
                 user_outcome: 0,
+                user_outcome_id: Some(encode_outcome_id(1, "yes")),
                 user_amount: 100,
                 pool_total_stake: 1_000,
                 tx_hash: Some(format!("tx{id}")),
@@ -1199,6 +1337,7 @@ mod tests {
             pool_total_stake: 1_000,
             pool_result: pool_result.map(|r| r.to_string()),
             user_outcome,
+            user_outcome_id: Some(encode_outcome_id(7, "yes")),
             user_amount: 100,
             prediction_created_at: Utc::now(),
         }
@@ -1261,6 +1400,7 @@ mod tests {
             pool_total_stake: row.pool_total_stake,
             pool_result: row.pool_result,
             user_outcome: row.user_outcome,
+            user_outcome_id: row.user_outcome_id,
             user_amount: row.user_amount,
             prediction_created_at: row.prediction_created_at,
             is_winning_outcome,
@@ -1308,9 +1448,48 @@ mod tests {
             pool_id: 1,
             user_address: address.to_string(),
             outcome: 0,
+            outcome_id: Some(encode_outcome_id(1, "yes")),
             amount: 100,
             created_at: Utc::now(),
         };
         assert_eq!(row.user_address, address);
+    }
+
+    // ── Stable outcome identifiers (#409) ─────────────────────────────────────
+
+    #[test]
+    fn outcome_id_encoding_is_canonical() {
+        assert_eq!(encode_outcome_id(42, "Yes"), "42:yes");
+        assert_eq!(encode_outcome_id(42, "  Over  2.5  "), "42:over_2.5");
+        assert_eq!(encode_outcome_id(7, "Team A"), "7:team_a");
+    }
+
+    #[test]
+    fn outcome_id_is_stable_across_reordering() {
+        let labels = vec!["Yes".to_string(), "No".to_string()];
+        let before = outcome_id_for_index(1, &labels, 0).unwrap();
+        // Reordering the outcome list must not change the identifier for a label.
+        let reordered = vec!["No".to_string(), "Yes".to_string()];
+        let after = outcome_id_for_index(1, &reordered, 1).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(before, "1:yes");
+    }
+
+    #[test]
+    fn outcome_id_resolution_rejects_invalid_indexes() {
+        let labels = vec!["Yes".to_string(), "No".to_string()];
+        assert_eq!(outcome_id_for_index(1, &labels, -1), None);
+        assert_eq!(outcome_id_for_index(1, &labels, 2), None);
+        assert_eq!(outcome_id_for_index(1, &[], 0), None);
+        assert_eq!(outcome_id_for_index(1, &["  ".to_string()], 0), None);
+    }
+
+    #[test]
+    fn outcome_id_is_scoped_to_pool() {
+        assert_ne!(
+            encode_outcome_id(1, "yes"),
+            encode_outcome_id(2, "yes"),
+            "identical labels in different pools must not collide"
+        );
     }
 }

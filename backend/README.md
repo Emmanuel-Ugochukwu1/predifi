@@ -311,3 +311,13 @@ wallet access token. A `PUT` can include `previous_endpoint` to atomically
 rotate a browser endpoint. Endpoint URLs and encryption keys are AES-GCM
 encrypted at rest; endpoint hashes are used for uniqueness checks. Expired
 subscriptions are removed by the notification worker.
+
+## Configuration reference and graceful shutdown
+
+- `docs/CONFIGURATION.md` is generated from `src/config_docs.rs`
+  (`cargo run --bin config_docs > ../docs/CONFIGURATION.md`). Unit tests fail when
+  `config.rs`, `.env.example` or the document drift; secrets are never rendered (#422).
+- On shutdown the HTTP server drains within `PREDIFI_SHUTDOWN_TIMEOUT_SECS`; workers
+  then share one 2 s deadline (`shutdown::stop_workers_within`) and stragglers are aborted.
+  Leased jobs are returned with `JobStore::release_leases(worker_id)` without burning an
+  attempt; unreleased leases simply expire and are re-claimed (#420).

@@ -210,3 +210,13 @@ and in the constants' documentation.
   ```
 
   It requires Docker, like the existing Redis TTL integration tests.
+
+## Per-client quotas for high-cost routes (#421)
+
+`client_quota.rs` provides `ClientQuota` (fixed window per client) and
+`resolve_client`. Identity precedence: (1) authenticated wallet from the JWT
+middleware (never a client header), (2) `X-Forwarded-For` only when the direct
+peer is in the trusted-proxy list (`parse_trusted_proxies`; walked right-to-left,
+first untrusted hop wins), (3) direct peer IP. Responses carry numeric
+`x-ratelimit-limit|remaining|reset` and `retry-after` on rejection; no header
+contains a wallet or IP.

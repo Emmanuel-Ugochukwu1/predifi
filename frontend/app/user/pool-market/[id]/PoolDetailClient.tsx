@@ -33,10 +33,14 @@ import {
   EmptyState,
   PartialDataBanner,
   PoolDetailSkeleton,
+  PricingUnitsLegend,
   ShareButton,
 } from "@/components/ui";
+import { deriveOutcomePricing } from "@/lib/probabilityUnits";
+import { sanitizeRichText } from "@/lib/security";
 import { useDemoMode } from "@/lib/demo/DemoModeProvider";
 import { demoPoolDetail } from "@/lib/demo/fixtures";
+import { useMarketEvents, type MarketEvent } from "@/lib/hooks/useMarketEvents";
 
 const SITE_URL = "https://predifi.app";
 
@@ -45,7 +49,34 @@ function formatStake(amount: number, token: string): string {
 }
 
 function outcomeLabel(outcome: number, labels?: string[]): string {
-  return labels?.[outcome] ?? `Outcome ${outcome + 1}`;
+  return sanitizeRichText(labels?.[outcome] ?? `Outcome ${outcome + 1}`);
+}
+
+const EVENT_LABELS: Record<MarketEvent["type"], string> = {
+  creation: "Market created",
+  trade: "Trade",
+  close: "Market closed",
+  resolution: "Market resolved",
+  claim: "Winnings claimed",
+};
+
+function formatEventTimestamp(timestamp: string | number | undefined): string {
+  if (timestamp === undefined || timestamp === null || timestamp === "") {
+    return "Timestamp unavailable";
+  }
+  const date =
+    typeof timestamp === "number" ? new Date(timestamp) : new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return "Timestamp unavailable";
+  }
+  return date.toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+}
+
+function eventKey(event: MarketEvent): string {
+  return event.id;
 }
 
 export interface PoolDetailClientProps {
@@ -107,6 +138,13 @@ export function PoolDetailClient({ poolId, initialPool }: PoolDetailClientProps)
     // Restore focus to the triggering control after the dialog unmounts.
     trigger?.focus();
   }, [activeDialog]);
+
+  const {
+    events,
+    isLoading: eventsLoading,
+    error: eventsError,
+    mutate: mutateEvents,
+  } = useMarketEvents(poolId);
 
   const pool = isDemoMode
     ? demoPoolDetail(poolId)
@@ -174,6 +212,7 @@ export function PoolDetailClient({ poolId, initialPool }: PoolDetailClientProps)
 
   const shareUrl = `${SITE_URL}/user/pool-market/${pool.pool_id}`;
   const shareTitle = `${pool.name} — predict on PrediFi`;
+  const description = sanitizeRichText(pool.description);
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] p-6 lg:p-8">
@@ -236,6 +275,8 @@ export function PoolDetailClient({ poolId, initialPool }: PoolDetailClientProps)
             <ShareButton url={shareUrl} title={shareTitle} text={pool.name} />
           </div>
         </div>
+
+        {description && <p className="text-sm text-zinc-400">{description}</p>}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -309,6 +350,86 @@ export function PoolDetailClient({ poolId, initialPool }: PoolDetailClientProps)
           </div>
         )}
 
+        <section
+          aria-labelledby="pool-activity-heading"
+          className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 space-y-3"
+        >
+          <h2
+            id="pool-activity-heading"
+            className="text-sm font-semibold text-white uppercase tracking-wide"
+          >
+            Activity
+          </h2>
+          {eventsLoading && events.length === 0 ? (
+            <p role="status" className="text-sm text-zinc-400">
+              Loading activity…
+            </p>
+          ) : eventsError && events.length === 0 ? (
+            <div role="alert" className="space-y-2">
+              <p className="text-sm text-zinc-400">
+                Couldn&apos;t load this market&apos;s activity.
+              </p>
+              <button
+                type="button"
+                onClick={() => void mutateEvents()}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/50 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
+              >
+                Retry activity
+              </button>
+            </div>
+          ) : events.length === 0 ? (
+            <p className="text-sm text-zinc-400">
+              No activity has been recorded for this market yet.
+            </p>
+          ) : (
+            <ol className="space-y-2">
+              {events.map((event) => (
+                <li
+                  key={eventKey(event)}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-800/40 px-4 py-3"
+                >
+                  <div className="space-y-0.5">
+                    <p className="text-sm text-zinc-200">
+                      {EVENT_LABELS[event.type] ?? event.type}
+                      {event.outcome != null && (
+                        <span className="ml-2 text-xs text-zinc-400">
+                          {outcomeLabel(
+                            event.outcome,
+                            pool.outcome_descriptions,
+                          )}
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      <time dateTime={event.timestamp || undefined}>
+                        {formatEventTimestamp(event.timestamp)}
+                      </time>
+                    </p>
+                  </div>
+                  {event.txHash ? (
+                    <a
+                      href={`https://stellar.expert/explorer/public/tx/${event.txHash}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs font-medium text-[#7DE3EC] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7DE3EC] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0A0A0A] rounded"
+                    >
+                      View transaction
+                      <span className="sr-only">
+                        {" "}
+                        for {EVENT_LABELS[event.type] ?? event.type}
+                      </span>
+                    </a>
+                  ) : (
+                    <span className="text-xs text-zinc-500">
+                      Transaction unavailable
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+
         <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 space-y-3">
           <h2 className="text-sm font-semibold text-white uppercase tracking-wide">
             Outcomes &amp; Odds
@@ -324,29 +445,55 @@ export function PoolDetailClient({ poolId, initialPool }: PoolDetailClientProps)
               className="bg-zinc-800/40 border-zinc-700 text-zinc-400"
             />
           ) : (
-            <div className="space-y-2">
-              {pool.odds.map((o) => (
-                <div
-                  key={o.outcome}
-                  className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-800/40 px-4 py-3"
-                >
-                  <span className="text-sm text-zinc-200">
-                    {outcomeLabel(o.outcome, pool.outcome_descriptions)}
-                    {pool.result != null &&
-                      Number(pool.result) === o.outcome && (
-                        <span className="ml-2 text-xs font-medium text-emerald-400">
-                          Winner
+            <div className="space-y-3">
+              <div className="space-y-2">
+                {pool.odds.map((o) => {
+                  const pricing = deriveOutcomePricing(
+                    o.stake,
+                    pool.total_stake,
+                    pool.token,
+                  );
+                  return (
+                    <div
+                      key={o.outcome}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-800/40 px-4 py-3"
+                    >
+                      <span className="text-sm text-zinc-200">
+                        {outcomeLabel(o.outcome, pool.outcome_descriptions)}
+                        {pool.result != null &&
+                          Number(pool.result) === o.outcome && (
+                            <span className="ml-2 text-xs font-medium text-emerald-400">
+                              Winner
+                            </span>
+                          )}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3 text-right">
+                        <span
+                          aria-label={pricing.probability.ariaLabel}
+                          className="text-xs font-mono text-[#7DE3EC]"
+                        >
+                          {pricing.probability.display}
                         </span>
-                      )}
-                  </span>
-                  <span className="text-sm font-medium text-white">
-                    {o.odds.toFixed(2)}x
-                    <span className="ml-2 text-zinc-500">
-                      ({formatStake(o.stake, pool.token)})
-                    </span>
-                  </span>
-                </div>
-              ))}
+                        <span
+                          aria-label={pricing.sharePrice.ariaLabel}
+                          className="text-xs font-mono text-zinc-400"
+                        >
+                          {pricing.sharePrice.status === "ok"
+                            ? `${pricing.sharePrice.display}/share`
+                            : pricing.sharePrice.display}
+                        </span>
+                        <span className="text-sm font-medium text-white">
+                          {o.odds.toFixed(2)}x
+                          <span className="ml-2 text-zinc-500">
+                            ({formatStake(o.stake, pool.token)})
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <PricingUnitsLegend token={pool.token} />
             </div>
           )}
         </div>

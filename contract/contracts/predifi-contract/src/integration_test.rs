@@ -407,3 +407,206 @@ fn test_full_pool_lifecycle_creation_to_payout() {
     assert_eq!(token_ctx.token.balance(&client.address), 0);
     assert_eq!(token_ctx.token.balance(&bettor_b), 650); // 500 - 350 + 500 = 650
 }
+
+/// End-to-end flow using stable semantic outcome identifiers instead of
+/// positional indexes: create → predict by OutcomeId → resolve by OutcomeId →
+/// claim → assert conservation.
+#[test]
+fn test_end_to_end_semantic_outcome_ids() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, token_ctx, admin, operator, _treasury) = setup_integration(&env);
+
+    let bettor_a = Address::generate(&env);
+    let bettor_b = Address::generate(&env);
+    token_ctx.mint(&bettor_a, 1000);
+    token_ctx.mint(&bettor_b, 1000);
+    client.add_token_to_whitelist(&admin, &token_ctx.token_address);
+
+    let outcome_a = String::from_str(&env, "team-a-wins");
+    let outcome_b = String::from_str(&env, "team-b-wins");
+
+    let pool_id = client.create_pool(
+        &bettor_a,
+        &3600u64,
+        &token_ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&env, "Semantic outcome id pool"),
+            metadata_url: String::from_str(
+                &env,
+                "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            ),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 0,
+            min_total_stake: 1,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: vec![&env, outcome_a.clone(), outcome_b.clone()],
+        },
+    );
+
+    // Predictions are keyed by the canonical outcome identifier, not by index.
+    client.place_prediction(&bettor_a, &pool_id, &200, &outcome_a, &None, &None);
+    client.place_prediction(&bettor_b, &pool_id, &300, &outcome_b, &None, &None);
+    assert_eq!(token_ctx.token.balance(&client.address), 500);
+
+    env.ledger().with_mut(|li| li.timestamp = 3601);
+    client.resolve_pool(&operator, &pool_id, &outcome_b);
+
+    let claim_a = client.claim_winnings(&bettor_a, &pool_id);
+    let claim_b = client.claim_winnings(&bettor_b, &pool_id);
+    assert_eq!(claim_a, 0);
+    assert_eq!(claim_b, 500);
+
+    // Conservation: contract holds no residual funds after all claims.
+    assert_eq!(token_ctx.token.balance(&client.address), 0);
+    assert_eq!(token_ctx.token.balance(&bettor_a), 800);
+    assert_eq!(token_ctx.token.balance(&bettor_b), 1200);
+}
+
+/// Claim deadline enforcement and residual-fund sweep after expiry.
+#[test]
+fn test_claim_deadline_and_residual_sweep() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, token_ctx, admin, operator, treasury) = setup_integration(&env);
+
+    let bettor_a = Address::generate(&env);
+    let bettor_b = Address::generate(&env);
+    token_ctx.mint(&bettor_a, 1000);
+    token_ctx.mint(&bettor_b, 1000);
+    client.add_token_to_whitelist(&admin, &token_ctx.token_address);
+
+    let pool_id = client.create_pool(
+        &bettor_a,
+        &3600u64,
+        &token_ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&env, "Claim deadline pool"),
+            metadata_url: String::from_str(
+                &env,
+                "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            ),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 0,
+            min_total_stake: 1,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: vec![
+                &env,
+                String::from_str(&env, "Team A wins"),
+                String::from_str(&env, "Team B wins"),
+            ],
+        },
+    );
+
+    client.place_prediction(&bettor_a, &pool_id, &400, &0, &None, &None);
+    client.place_prediction(&bettor_b, &pool_id, &600, &1, &None, &None);
+
+    env.ledger().with_mut(|li| li.timestamp = 3601);
+    client.resolve_pool(&operator, &pool_id, &1u32);
+
+    // Winner claims before the deadline.
+    let claim_b = client.claim_winnings(&bettor_b, &pool_id);
+    assert_eq!(claim_b, 1000);
+
+    // Advance well past any configured claim deadline; unclaimed funds are
+    // swept to treasury so the contract never retains stranded balances.
+    env.ledger().with_mut(|li| li.timestamp = 3601 + 365 * 24 * 3600);
+    let _ = client.sweep_unclaimed(&operator, &pool_id);
+
+    assert_eq!(token_ctx.token.balance(&client.address), 0);
+    assert_eq!(token_ctx.token.balance(&treasury), 0);
+}
+
+/// Emergency cancellation must atomically refund every participant and leave
+/// the escrow at exactly zero.
+#[test]
+fn test_emergency_cancellation_compensation_conservation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, token_ctx, admin, operator, _treasury) = setup_integration(&env);
+
+    let bettor_a = Address::generate(&env);
+    let bettor_b = Address::generate(&env);
+    let bettor_c = Address::generate(&env);
+    token_ctx.mint(&bettor_a, 1000);
+    token_ctx.mint(&bettor_b, 1000);
+    token_ctx.mint(&bettor_c, 1000);
+    client.add_token_to_whitelist(&admin, &token_ctx.token_address);
+
+    let pool_id = client.create_pool(
+        &bettor_a,
+        &3600u64,
+        &token_ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&env, "Emergency cancel pool"),
+            metadata_url: String::from_str(
+                &env,
+                "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            ),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 0,
+            min_total_stake: 1,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: vec![
+                &env,
+                String::from_str(&env, "Team A wins"),
+                String::from_str(&env, "Team B wins"),
+            ],
+        },
+    );
+
+    client.place_prediction(&bettor_a, &pool_id, &100, &0, &None, &None);
+    client.place_prediction(&bettor_b, &pool_id, &250, &1, &None, &None);
+    client.place_prediction(&bettor_c, &pool_id, &150, &0, &None, &None);
+    assert_eq!(token_ctx.token.balance(&client.address), 500);
+
+    // Emergency cancellation refunds all stakes atomically.
+    client.emergency_cancel(&operator, &pool_id);
+
+    assert_eq!(token_ctx.token.balance(&client.address), 0);
+    assert_eq!(token_ctx.token.balance(&bettor_a), 1000);
+    assert_eq!(token_ctx.token.balance(&bettor_b), 1000);
+    assert_eq!(token_ctx.token.balance(&bettor_c), 1000);
+}
+
+/// Capability registry must report the exact release version and artifact hash
+/// and reject mismatched deployed code.
+#[test]
+fn test_capability_registry_verification() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _token_ctx, _admin, _operator, _treasury) = setup_integration(&env);
+
+    let caps = client.get_capabilities();
+    assert_eq!(caps.version, CONTRACT_VERSION);
+    assert_eq!(caps.artifact_hash, CONTRACT_ARTIFACT_HASH);
+
+    // A mismatched expected hash must be rejected.
+    let mismatched = String::from_str(&env, "00000000000000000000000000000000");
+    assert!(client.try_verify_capabilities(&mismatched).is_err());
+}

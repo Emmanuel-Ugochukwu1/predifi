@@ -68,6 +68,31 @@ impl StepUpRequired {
     }
 }
 
+/// Dependency whose call consumed the remaining request budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineDependency {
+    Database,
+    Redis,
+    SorobanRpc,
+}
+
+impl DeadlineDependency {
+    /// Stable, client-safe identifier for the dependency.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeadlineDependency::Database => "database",
+            DeadlineDependency::Redis => "redis",
+            DeadlineDependency::SorobanRpc => "soroban_rpc",
+        }
+    }
+}
+
+impl fmt::Display for DeadlineDependency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Centralized application error type for mapping lower-level errors
 /// (like database errors) to high-level variants used by the API.
 #[derive(Debug)]
@@ -92,10 +117,47 @@ pub enum AppError {
     UpstreamUnavailable(String),
     /// Upstream dependency did not answer within its deadline.
     UpstreamTimeout(String),
+    /// The end-to-end request deadline expired while waiting on a dependency
+    /// (Postgres, Redis or Soroban RPC). Always retryable.
+    RequestDeadlineExceeded {
+        /// Which dependency the request was waiting on when the budget ran out.
+        dependency: DeadlineDependency,
+    },
     /// Liquidity pool state is stale (older than the quote freshness window).
     StalePoolState(String),
     /// Liquidity pool state is not supported by the adopted pricing model.
     UnsupportedPoolState(String),
+    /// A wallet signature failed verification (#298).
+    InvalidSignature,
+    /// A wallet signature proof was already consumed (#298).
+    ReplayedProof,
+    /// The submitted profile/discussion revision is not newer than the stored
+    /// one, or does not match the expected predecessor (#298, #299).
+    StaleRevision,
+    /// The wallet no longer owns the resource and must re-prove ownership
+    /// before further edits (#298).
+    WalletRotationRequired,
+    /// A discussion reply would exceed the maximum thread depth (#299).
+    DiscussionDepthExceeded,
+    /// A discussion body exceeds the maximum allowed size (#299).
+    DiscussionBodyTooLarge,
+    /// The parent comment of a discussion reply has been deleted (#299).
+    DiscussionParentDeleted,
+    /// A claim was submitted after the claim deadline (including any approved
+    /// outage extension) had elapsed (#410).
+    ClaimDeadlineExpired,
+    /// An outage extension request was malformed, out of range, or not
+    /// permitted for the current claim state (#410).
+    InvalidOutageExtension(String),
+    /// A residual-funds sweep was attempted without an explicit governance
+    /// authorization for the target claim (#410).
+    ResidualSweepNotAuthorized,
+    /// Emergency cancellation could not atomically compensate all participants
+    /// (refund, fee, referral) and was rolled back (#414).
+    EmergencyCancellationCompensationFailed(String),
+    /// The deployed contract artifact does not match the published capability
+    /// registry version or code hash (#416).
+    CapabilityRegistryMismatch(String),
     ServiceUnavailable(String),
     Internal(String),
 }
@@ -126,8 +188,27 @@ impl fmt::Display for AppError {
             AppError::TokenStoreUnavailable => write!(f, "token store unavailable"),
             AppError::UpstreamUnavailable(msg) => write!(f, "upstream unavailable: {}", msg),
             AppError::UpstreamTimeout(msg) => write!(f, "upstream timeout: {}", msg),
+            AppError::RequestDeadlineExceeded { dependency } => {
+                write!(f, "request deadline exceeded while waiting on {}", dependency)
+            }
             AppError::StalePoolState(msg) => write!(f, "stale pool state: {}", msg),
             AppError::UnsupportedPoolState(msg) => write!(f, "unsupported pool state: {}", msg),
+            AppError::InvalidSignature => write!(f, "invalid signature"),
+            AppError::ReplayedProof => write!(f, "replayed proof"),
+            AppError::StaleRevision => write!(f, "stale revision"),
+            AppError::WalletRotationRequired => write!(f, "wallet rotation required"),
+            AppError::DiscussionDepthExceeded => write!(f, "discussion depth exceeded"),
+            AppError::DiscussionBodyTooLarge => write!(f, "discussion body too large"),
+            AppError::DiscussionParentDeleted => write!(f, "discussion parent deleted"),
+            AppError::ClaimDeadlineExpired => write!(f, "claim deadline expired"),
+            AppError::InvalidOutageExtension(msg) => write!(f, "invalid outage extension: {}", msg),
+            AppError::ResidualSweepNotAuthorized => write!(f, "residual sweep not authorized"),
+            AppError::EmergencyCancellationCompensationFailed(msg) => {
+                write!(f, "emergency cancellation compensation failed: {}", msg)
+            }
+            AppError::CapabilityRegistryMismatch(msg) => {
+                write!(f, "capability registry mismatch: {}", msg)
+            }
             AppError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
     }
@@ -158,8 +239,28 @@ impl AppError {
             }
             AppError::UpstreamUnavailable(_) => (S::BAD_GATEWAY, c::UPSTREAM_UNAVAILABLE),
             AppError::UpstreamTimeout(_) => (S::GATEWAY_TIMEOUT, c::UPSTREAM_TIMEOUT),
+            AppError::RequestDeadlineExceeded { .. } => {
+                (S::GATEWAY_TIMEOUT, c::REQUEST_DEADLINE_EXCEEDED)
+            }
             AppError::StalePoolState(_) => (S::CONFLICT, c::STALE_POOL_STATE),
             AppError::UnsupportedPoolState(_) => (S::UNPROCESSABLE_ENTITY, c::UNSUPPORTED_POOL_STATE),
+            AppError::InvalidSignature => (S::UNAUTHORIZED, c::INVALID_SIGNATURE),
+            AppError::ReplayedProof => (S::CONFLICT, c::REPLAYED_PROOF),
+            AppError::StaleRevision => (S::CONFLICT, c::STALE_REVISION),
+            AppError::WalletRotationRequired => (S::FORBIDDEN, c::WALLET_ROTATION_REQUIRED),
+            AppError::DiscussionDepthExceeded => (S::UNPROCESSABLE_ENTITY, c::DISCUSSION_DEPTH_EXCEEDED),
+            AppError::DiscussionBodyTooLarge => (S::PAYLOAD_TOO_LARGE, c::DISCUSSION_BODY_TOO_LARGE),
+            AppError::DiscussionParentDeleted => (S::CONFLICT, c::DISCUSSION_PARENT_DELETED),
+            AppError::ClaimDeadlineExpired => (S::CONFLICT, c::CLAIM_DEADLINE_EXPIRED),
+            AppError::InvalidOutageExtension(_) => (S::BAD_REQUEST, c::INVALID_OUTAGE_EXTENSION),
+            AppError::ResidualSweepNotAuthorized => (S::FORBIDDEN, c::RESIDUAL_SWEEP_NOT_AUTHORIZED),
+            AppError::EmergencyCancellationCompensationFailed(_) => (
+                S::INTERNAL_SERVER_ERROR,
+                c::EMERGENCY_CANCELLATION_COMPENSATION_FAILED,
+            ),
+            AppError::CapabilityRegistryMismatch(_) => {
+                (S::CONFLICT, c::CAPABILITY_REGISTRY_MISMATCH)
+            }
             AppError::ServiceUnavailable(_) => (S::SERVICE_UNAVAILABLE, c::SERVICE_UNAVAILABLE),
             AppError::Internal(_) => (S::INTERNAL_SERVER_ERROR, c::INTERNAL_ERROR),
         }
@@ -273,6 +374,9 @@ impl axum::response::IntoResponse for AppError {
             | AppError::UpstreamTimeout(msg)
             | AppError::StalePoolState(msg)
             | AppError::UnsupportedPoolState(msg)
+            | AppError::InvalidOutageExtension(msg)
+            | AppError::EmergencyCancellationCompensationFailed(msg)
+            | AppError::CapabilityRegistryMismatch(msg)
             | AppError::ServiceUnavailable(msg)
             | AppError::Internal(msg) => ApiResponse::<()>::error(status, code, msg).into_response(),
             AppError::StepUpRequired(step_up) => {
@@ -281,6 +385,18 @@ impl axum::response::IntoResponse for AppError {
                     "action": step_up.action,
                 });
                 error_response_with_details(status, code, details)
+            }
+            AppError::RequestDeadlineExceeded { dependency } => {
+                let details = serde_json::json!({
+                    "reason": "request_deadline_exceeded",
+                    "dependency": dependency.as_str(),
+                });
+                let mut resp = error_response_with_details(status, code, details);
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+                resp
             }
             AppError::AbuseRejected(rejection) => {
                 let mut details = serde_json::Map::new();
@@ -314,10 +430,79 @@ impl axum::response::IntoResponse for AppError {
             AppError::TokenRevoked
             | AppError::RateLimited
             | AppError::DatabaseUnavailable
-            | AppError::TokenStoreUnavailable => {
+            | AppError::TokenStoreUnavailable
+            | AppError::InvalidSignature
+            | AppError::ReplayedProof
+            | AppError::StaleRevision
+            | AppError::WalletRotationRequired
+            | AppError::DiscussionDepthExceeded
+            | AppError::DiscussionBodyTooLarge
+            | AppError::DiscussionParentDeleted
+            | AppError::ClaimDeadlineExpired
+            | AppError::ResidualSweepNotAuthorized => {
                 ApiResponse::<()>::error(status, code, crate::response::safe_message(code))
                     .into_response()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn request_deadline_exceeded_is_stable_and_retryable() {
+        for dependency in [
+            DeadlineDependency::Database,
+            DeadlineDependency::Redis,
+            DeadlineDependency::SorobanRpc,
+        ] {
+            let err = AppError::RequestDeadlineExceeded { dependency };
+            let (status, code) = err.status_and_code();
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(code, crate::response::error_codes::REQUEST_DEADLINE_EXCEEDED);
+            assert!(
+                crate::response::is_retryable(code),
+                "deadline expiry must be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn request_deadline_exceeded_is_distinct_from_permanent_failures() {
+        let deadline = AppError::RequestDeadlineExceeded {
+            dependency: DeadlineDependency::Database,
+        };
+        let permanent = AppError::DatabaseUnavailable;
+        assert_ne!(deadline.status_and_code().1, permanent.status_and_code().1);
+        assert_ne!(
+            deadline.status_and_code().1,
+            AppError::UpstreamTimeout("x".to_string()).status_and_code().1
+        );
+    }
+
+    #[test]
+    fn deadline_dependency_labels_are_stable() {
+        assert_eq!(DeadlineDependency::Database.as_str(), "database");
+        assert_eq!(DeadlineDependency::Redis.as_str(), "redis");
+        assert_eq!(DeadlineDependency::SorobanRpc.as_str(), "soroban_rpc");
+    }
+
+    #[test]
+    fn request_deadline_response_carries_retry_after_and_safe_details() {
+        use axum::response::IntoResponse;
+        let resp = AppError::RequestDeadlineExceeded {
+            dependency: DeadlineDependency::Redis,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

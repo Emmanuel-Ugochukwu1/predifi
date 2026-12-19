@@ -47,6 +47,33 @@ export const MAX_STAKE: Record<string, number> = {
   STRK: 1_000_000,
 };
 
+/** Maximum length of a canonical outcome label (in Unicode code points).
+ * Source: contract `constants.rs` MAX_OUTCOME_DESCRIPTION_LEN = 128.
+ */
+export const MAX_OUTCOME_LABEL_LENGTH = 128;
+
+/**
+ * Canonical `OutcomeId` encoding for a market outcome label.
+ *
+ * Outcome identity is derived from the label itself rather than its position
+ * in the outcomes array, so reordering outcomes never changes identity.
+ * Encoding rules (must match the on-chain implementation):
+ *   1. Trim leading/trailing whitespace.
+ *   2. Collapse any internal run of whitespace to a single ASCII space.
+ *   3. Apply Unicode NFKC normalization.
+ *   4. Lowercase using locale-independent case folding.
+ *
+ * The result is a stable, human-readable identifier; uniqueness is enforced
+ * on this canonical form (not on the raw label).
+ */
+export function canonicalOutcomeId(label: string): string {
+  return label
+    .trim()
+    .replace(/\s+/g, " ")
+    .normalize("NFKC")
+    .toLowerCase();
+}
+
 /** Minimum number of outcomes a pool must define.
  * Source: contract `constants.rs` implicitly (binary markets minimum).
  */
@@ -164,15 +191,20 @@ export function validateCreatePool(
       const trimmed = outcome.trim();
       if (!trimmed) return "Outcome label is required.";
       // Source: contract `constants.rs` MAX_OUTCOME_DESCRIPTION_LEN = 128.
-      if (trimmed.length > 128) return "Must be 128 characters or fewer.";
+      if (Array.from(trimmed).length > MAX_OUTCOME_LABEL_LENGTH) {
+        return "Must be 128 characters or fewer.";
+      }
       return undefined;
     },
   );
 
-  const trimmedOutcomes = values.outcomes.map((o) => o.trim().toLowerCase());
-  trimmedOutcomes.forEach((outcome, index) => {
-    if (!outcome || outcomeErrors[index]) return;
-    const firstDuplicateIndex = trimmedOutcomes.indexOf(outcome);
+  // Uniqueness is enforced on the canonical OutcomeId encoding so that
+  // labels differing only by case, whitespace, or Unicode normalization
+  // cannot collide on-chain.
+  const canonicalOutcomes = values.outcomes.map((o) => canonicalOutcomeId(o));
+  canonicalOutcomes.forEach((outcomeId, index) => {
+    if (!outcomeId || outcomeErrors[index]) return;
+    const firstDuplicateIndex = canonicalOutcomes.indexOf(outcomeId);
     if (firstDuplicateIndex !== index) {
       outcomeErrors[index] = "Outcome labels must be unique.";
     }

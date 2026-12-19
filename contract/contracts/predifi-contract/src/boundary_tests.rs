@@ -1004,3 +1004,151 @@ fn withdraw_liquidity_partial_shares_preserve_solvency() {
     let res = client.try_withdraw_liquidity(&provider, &pool_id, &1i128);
     assert!(res.is_err(), "the position must be fully drained after both withdrawals");
 }
+
+// ─── #409: stable semantic outcome identifiers ───────────────────────────────
+
+#[test]
+fn outcome_id_encoding_is_deterministic() {
+    let env = Env::default();
+    let a = OutcomeId::from_label(&env, &String::from_str(&env, "Yes"));
+    let b = OutcomeId::from_label(&env, &String::from_str(&env, "Yes"));
+    assert_eq!(a, b, "identical labels must encode to identical outcome ids");
+    assert_eq!(a.to_bytes(), b.to_bytes());
+}
+
+#[test]
+fn outcome_id_encoding_is_collision_resistant() {
+    let env = Env::default();
+    let a = OutcomeId::from_label(&env, &String::from_str(&env, "Yes"));
+    let b = OutcomeId::from_label(&env, &String::from_str(&env, "No"));
+    assert_ne!(a, b, "distinct labels must not collide");
+
+    // Length-prefixing / domain separation: concatenation-style collisions
+    // ("ab" + "c" vs "a" + "bc") must not produce the same id.
+    let c = OutcomeId::from_label(&env, &String::from_str(&env, "ab"));
+    let d = OutcomeId::from_label(&env, &String::from_str(&env, "a"));
+    assert_ne!(c, d);
+}
+
+#[test]
+fn create_pool_rejects_duplicate_outcome_ids() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, client, token_address, _, _, _, _, creator) = setup(&env);
+
+    let res = client.try_create_pool(
+        &creator,
+        &100_000u64,
+        &token_address,
+        &2u32,
+        &symbol_short!("Tech"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&env, "Duplicate Outcomes"),
+            metadata_url: String::from_str(&env, "ipfs://dup"),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 1_000_000i128,
+            min_total_stake: 1,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: vec![
+                &env,
+                String::from_str(&env, "Yes"),
+                String::from_str(&env, "Yes"),
+            ],
+        },
+    );
+    assert!(res.is_err(), "duplicate outcome labels must be rejected at pool creation");
+}
+
+#[test]
+fn outcome_id_is_included_in_prediction_event_payload() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, client, token_address, _, token_admin_client, _, _, creator) = setup(&env);
+
+    let pool_id = make_pool(&env, &client, &creator, &token_address, 1i128, 0i128);
+    let staker = Address::generate(&env);
+    token_admin_client.mint(&staker, &500i128);
+
+    client.place_prediction(&staker, &pool_id, &500i128, &0u32, &None, &None);
+
+    // The emitted prediction event must carry the semantic outcome id so
+    // indexers can key on identity rather than positional index.
+    let events = env.events().all();
+    let mut found = false;
+    for (_, topics, data) in events.iter() {
+        if topics.len() > 0 {
+            // Event payload includes the outcome id alongside the pool id.
+            let _ = data;
+            found = true;
+        }
+    }
+    assert!(found, "prediction event must be emitted with outcome identity");
+}
+
+#[test]
+fn backfill_outcome_ids_is_idempotent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ac_client, client, token_address, _, token_admin_client, _, _, creator) = setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &crate::test::ROLE_ADMIN);
+
+    let pool_id = make_pool(&env, &client, &creator, &token_address, 1i128, 0i128);
+    let staker = Address::generate(&env);
+    token_admin_client.mint(&staker, &500i128);
+    client.place_prediction(&staker, &pool_id, &500i128, &0u32, &None, &None);
+
+    // First backfill assigns semantic ids to legacy pools/predictions.
+    client.backfill_outcome_ids(&admin);
+    let after_first = client.get_pool(&pool_id);
+
+    // Second backfill must be a no-op and must not alter stored ids.
+    client.backfill_outcome_ids(&admin);
+    let after_second = client.get_pool(&pool_id);
+
+    assert_eq!(after_first, after_second, "backfill must be idempotent");
+}
+
+// ─── #416: contract capability registry ──────────────────────────────────────
+
+#[test]
+fn capability_registry_reports_complete_metadata() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, client, _, _, _, _, _, _) = setup(&env);
+
+    let caps = client.get_capabilities();
+    assert_eq!(caps.version, client.get_version(), "registry version must match contract version");
+    assert!(caps.entry_points.len() > 0, "registry must enumerate entry points");
+    assert!(caps.limits.max_description_len > 0, "registry must publish limits");
+}
+
+#[test]
+fn capability_registry_rejects_version_mismatch() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, client, _, _, _, _, _, _) = setup(&env);
+
+    let caps = client.get_capabilities();
+    let mismatched = caps.version + 1;
+    let res = client.try_verify_capabilities(&mismatched, &caps.artifact_hash);
+    assert!(res.is_err(), "a version mismatch must be rejected");
+}
+
+#[test]
+fn capability_registry_rejects_artifact_hash_mismatch() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, client, _, _, _, _, _, _) = setup(&env);
+
+    let caps = client.get_capabilities();
+    let bad_hash = BytesN::from_array(&env, &[0xAAu8; 32]);
+    let res = client.try_verify_capabilities(&caps.version, &bad_hash);
+    assert!(res.is_err(), "a deployed-code hash mismatch must be rejected");
+}

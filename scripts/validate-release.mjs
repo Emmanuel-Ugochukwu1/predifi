@@ -104,6 +104,53 @@ export function validateRelease(example) {
     );
   }
 
+  // Verify the contract capability registry descriptor is derived from the exact
+  // release artifact and matches the manifest's recorded version and hash.
+  const registry = example.capability_registry;
+  requireCond(registry != null, 'missing capability registry descriptor');
+  requireCond(registry.registry_version === 1, 'unsupported capability registry version');
+  requireCond(
+    registry.contract_version === version,
+    'capability registry version mismatch'
+  );
+  requireCond(
+    /^sha256:[0-9a-f]{64}$/.test(registry.artifact_digest),
+    'invalid capability registry artifact digest'
+  );
+  requireCond(
+    registry.artifact_digest === `sha256:${artifacts['predifi-contract'].sha256}`,
+    'capability registry artifact digest mismatch'
+  );
+  requireCond(
+    registry.source_commit === source.commit,
+    'capability registry source commit mismatch'
+  );
+  requireCond(
+    Array.isArray(registry.entry_points) && registry.entry_points.length > 0,
+    'missing capability registry entry points'
+  );
+  requireCond(
+    registry.limits != null && typeof registry.limits === 'object',
+    'missing capability registry limits'
+  );
+  requireCond(
+    Array.isArray(registry.optional_features),
+    'missing capability registry optional features'
+  );
+  if (registry.generated_from_artifact_hex != null) {
+    const generatedDigest =
+      'sha256:' +
+      crypto
+        .createHash('sha256')
+        .update(Buffer.from(registry.generated_from_artifact_hex, 'hex'))
+        .digest('hex');
+    requireCond(
+      generatedDigest === registry.artifact_digest,
+      'capability registry not generated from exact release artifact'
+    );
+  }
+=======
+
   const seen = new Set();
   const covered = new Set();
   for (const record of example.deployments) {
@@ -261,6 +308,44 @@ export function runValidationSuite(targetFile) {
   } catch (err) {
     requireCond(err.message === 'missing build toolchain', `unexpected rejection: ${err.message}`);
     console.log('PASS: rejected missing build toolchain');
+  }
+
+  // Negative test cases: capability registry descriptor binding
+  if (example.capability_registry != null) {
+    const registryCases = [
+      ['registry_version', 2, 'unsupported capability registry version'],
+      ['contract_version', '0.2.0', 'capability registry version mismatch'],
+      ['artifact_digest', 'sha256:' + '0'.repeat(64), 'capability registry artifact digest mismatch'],
+      ['source_commit', '2'.repeat(40), 'capability registry source commit mismatch'],
+      ['entry_points', [], 'missing capability registry entry points'],
+      ['limits', null, 'missing capability registry limits'],
+      ['optional_features', null, 'missing capability registry optional features'],
+    ];
+
+    for (const [key, value, expected] of registryCases) {
+      const changed = JSON.parse(JSON.stringify(example));
+      changed.capability_registry[key] = value;
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(err.message === expected, `unexpected rejection: ${err.message}`);
+        console.log(`PASS: rejected ${expected}`);
+      }
+    }
+
+    if (example.capability_registry.generated_from_artifact_hex != null) {
+      const changed = JSON.parse(JSON.stringify(example));
+      changed.capability_registry.generated_from_artifact_hex = '00'.repeat(32);
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(
+          err.message === 'capability registry not generated from exact release artifact',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected capability registry not generated from exact release artifact');
+      }
+    }
   }
 
   // Negative test cases: frontend provenance and artifact digest policy

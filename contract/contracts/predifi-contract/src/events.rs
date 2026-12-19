@@ -172,6 +172,8 @@ pub const EVENT_SCHEMAS_V1: &[EventSchemaEntry] = &[
     EventSchemaEntry { topic: "refund_policy_applied", field_count: 2 },
     EventSchemaEntry { topic: "refund_pool_settled", field_count: 2 },
     EventSchemaEntry { topic: "upgrade", field_count: 2 },
+    EventSchemaEntry { topic: "upgrade_proposed", field_count: 5 },
+    EventSchemaEntry { topic: "upgrade_cancelled", field_count: 2 },
     EventSchemaEntry { topic: "contract_upgraded", field_count: 2 },
     EventSchemaEntry { topic: "oracle_init", field_count: 2 },
     EventSchemaEntry { topic: "price_feed_updated", field_count: 2 },
@@ -186,6 +188,19 @@ pub const EVENT_SCHEMAS_V1: &[EventSchemaEntry] = &[
     EventSchemaEntry { topic: "liquidity_shares_minted", field_count: 7 },
     EventSchemaEntry { topic: "liquidity_shares_burned", field_count: 7 },
     EventSchemaEntry { topic: "liquidity_reserves_updated", field_count: 6 },
+    // Issue #409: stable semantic outcome identifiers.
+    EventSchemaEntry { topic: "outcome_id_registered", field_count: 4 },
+    // Issue #410: claim expiry and unclaimed-funds disposition.
+    EventSchemaEntry { topic: "claim_deadline_set", field_count: 4 },
+    EventSchemaEntry { topic: "claim_deadline_extended", field_count: 5 },
+    EventSchemaEntry { topic: "residual_funds_swept", field_count: 6 },
+    // Issue #414: emergency cancellation compensation semantics.
+    EventSchemaEntry { topic: "emergency_cancel_compensation", field_count: 7 },
+    EventSchemaEntry { topic: "emergency_cancel_refund", field_count: 6 },
+    EventSchemaEntry { topic: "emergency_cancel_fee_adjustment", field_count: 5 },
+    EventSchemaEntry { topic: "emergency_cancel_referral_adjustment", field_count: 5 },
+    // Issue #416: contract capability registry.
+    EventSchemaEntry { topic: "capability_registry_published", field_count: 5 },
 ];
 
 /// Returns the pinned schema table for a supported version, or `None`.
@@ -789,6 +804,8 @@ pub struct PoolResolvedEvent {
     pub operator: Address,
     /// Winning outcome index (0-indexed).
     pub outcome: u32,
+    /// Stable semantic identifier of the winning outcome (issue #409).
+    pub outcome_id: Symbol,
 }
 
 /// Emitted when an oracle submits a resolution outcome with proof.
@@ -862,6 +879,8 @@ pub struct OracleResolvedEvent {
     pub outcome: u32,
     /// String proof or URI pointing to oracle data validation payload.
     pub proof: String,
+    /// Stable semantic identifier of the decided outcome (issue #409).
+    pub outcome_id: Symbol,
 }
 
 /// Emitted when a pool is canceled by an authorized party or due to emergency conditions.
@@ -2483,6 +2502,10 @@ pub struct ResolutionConflictEvent {
     pub outcome: u32,
     /// Previously reported outcome on record.
     pub existing_outcome: u32,
+    /// Stable semantic identifier of the reported outcome (issue #409).
+    pub outcome_id: Symbol,
+    /// Stable semantic identifier of the previously recorded outcome (issue #409).
+    pub existing_outcome_id: Symbol,
 }
 
 /// Emitted when a user address is added to a private pool's allowed participant whitelist.
@@ -2688,6 +2711,376 @@ pub struct OracleFreshnessBoundsSetEvent {
     pub max_freshness: u64,
 }
 
+// ── Oracle Signer Rotation Events (#405) ─────────────────────────────────────
+
+/// Emitted when an admin registers a new oracle signing key for a domain.
+///
+/// # When Emitted
+/// Inside the signer-rotation path when an authorized admin adds a new
+/// signer public key to the governed signer set for a given domain separator.
+/// The new key becomes eligible to sign oracle payloads once the rotation
+/// takes effect.
+///
+/// # Event Fields
+/// - `admin` - Admin address performing the rotation.
+/// - `domain` - Domain separator the signer is bound to (prevents cross-domain replay).
+/// - `signer` - 32-byte public key of the newly registered signer.
+/// - `effective_at` - Ledger timestamp from which the signer is accepted.
+#[contractevent(topics = ["oracle_signer_added"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleSignerAddedEvent {
+    /// Admin address performing the rotation.
+    pub admin: Address,
+    /// Domain separator the signer is bound to.
+    pub domain: Symbol,
+    /// 32-byte public key of the newly registered signer.
+    pub signer: BytesN<32>,
+    /// Ledger timestamp from which the signer is accepted.
+    pub effective_at: u64,
+}
+
+/// Emitted when an admin revokes an oracle signing key for a domain.
+///
+/// # When Emitted
+/// Inside the signer-rotation path when an authorized admin removes a signer
+/// public key from the governed signer set. Payloads signed by a revoked key
+/// are rejected from `revoked_at` onward.
+///
+/// # Event Fields
+/// - `admin` - Admin address performing the rotation.
+/// - `domain` - Domain separator the signer was bound to.
+/// - `signer` - 32-byte public key of the revoked signer.
+/// - `revoked_at` - Ledger timestamp from which the signer is rejected.
+#[contractevent(topics = ["oracle_signer_revoked"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleSignerRevokedEvent {
+    /// Admin address performing the rotation.
+    pub admin: Address,
+    /// Domain separator the signer was bound to.
+    pub domain: Symbol,
+    /// 32-byte public key of the revoked signer.
+    pub signer: BytesN<32>,
+    /// Ledger timestamp from which the signer is rejected.
+    pub revoked_at: u64,
+}
+
+/// Emitted when a signed oracle payload is accepted on-chain.
+///
+/// # When Emitted
+/// After signature verification, domain separation, timestamp freshness, asset
+/// binding and replay-protection checks all pass and the payload is applied.
+///
+/// # Event Fields
+/// - `domain` - Domain separator the payload was signed under.
+/// - `signer` - 32-byte public key of the signer that produced the signature.
+/// - `nonce` - Monotonic replay-protection nonce consumed by this payload.
+/// - `asset` - Asset address the payload is bound to.
+/// - `timestamp` - Payload timestamp validated against freshness bounds.
+#[contractevent(topics = ["oracle_payload_verified"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OraclePayloadVerifiedEvent {
+    /// Domain separator the payload was signed under.
+    pub domain: Symbol,
+    /// 32-byte public key of the signer that produced the signature.
+    pub signer: BytesN<32>,
+    /// Monotonic replay-protection nonce consumed by this payload.
+    pub nonce: u64,
+    /// Asset address the payload is bound to.
+    pub asset: Address,
+    /// Payload timestamp validated against freshness bounds.
+    pub timestamp: u64,
+}
+
+// ── Per-Feed Circuit Breaker Events (#406) ───────────────────────────────────
+
+/// Emitted when a feed transitions between circuit-breaker states.
+///
+/// # When Emitted
+/// Whenever a governed feed changes state (e.g. `Active -> Stale`,
+/// `Active -> Discontinuous`, `Active -> Paused`, `Stale -> Recovered`).
+/// Transitions are bounded and deterministic so affected markets can be
+/// resolved consistently off-chain.
+///
+/// # Event Fields
+/// - `feed_id` - Governed feed identifier whose state changed.
+/// - `from_state` - Numeric state code before the transition
+///   (0=Active, 1=Stale, 2=Discontinuous, 3=Paused, 4=Recovered).
+/// - `to_state` - Numeric state code after the transition.
+/// - `reason_code` - Deterministic reason code for the transition.
+/// - `timestamp` - Ledger timestamp of the transition.
+#[contractevent(topics = ["feed_circuit_breaker_transition"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedCircuitBreakerTransitionEvent {
+    /// Governed feed identifier whose state changed.
+    pub feed_id: Symbol,
+    /// Numeric state code before the transition.
+    pub from_state: u32,
+    /// Numeric state code after the transition.
+    pub to_state: u32,
+    /// Deterministic reason code for the transition.
+    pub reason_code: u32,
+    /// Ledger timestamp of the transition.
+    pub timestamp: u64,
+}
+
+/// Emitted when a feed is explicitly paused by an administrator.
+///
+/// # When Emitted
+/// Inside the admin pause path for a governed feed. Markets bound to the feed
+/// enter a deterministic paused handling rule until the feed recovers.
+///
+/// # Event Fields
+/// - `admin` - Admin address pausing the feed.
+/// - `feed_id` - Governed feed identifier paused.
+/// - `timestamp` - Ledger timestamp of the pause.
+#[contractevent(topics = ["feed_paused"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedPausedEvent {
+    /// Admin address pausing the feed.
+    pub admin: Address,
+    /// Governed feed identifier paused.
+    pub feed_id: Symbol,
+    /// Ledger timestamp of the pause.
+    pub timestamp: u64,
+}
+
+/// Emitted when a paused or tripped feed recovers to the active state.
+///
+/// # When Emitted
+/// When a feed satisfies the deterministic recovery conditions (fresh,
+/// continuous observation within bounds) and returns to `Active`.
+///
+/// # Event Fields
+/// - `feed_id` - Governed feed identifier that recovered.
+/// - `recovered_at` - Ledger timestamp of recovery.
+/// - `observation_timestamp` - Feed-side timestamp of the observation that
+///   satisfied recovery.
+#[contractevent(topics = ["feed_recovered"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedRecoveredEvent {
+    /// Governed feed identifier that recovered.
+    pub feed_id: Symbol,
+    /// Ledger timestamp of recovery.
+    pub recovered_at: u64,
+    /// Feed-side timestamp of the observation that satisfied recovery.
+    pub observation_timestamp: u64,
+}
+
+// ── Resolution Challenge Economic Events (#407) ──────────────────────────────
+
+/// Emitted when a resolution challenge is opened and a bond is posted.
+///
+/// # When Emitted
+/// Inside the challenge-window path when a challenger posts the bounded bond
+/// required to dispute a proposed resolution.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose resolution is challenged.
+/// - `challenger` - Address posting the challenge bond.
+/// - `bond` - Bond amount posted (bounded by protocol limits).
+/// - `timestamp` - Ledger timestamp the challenge was opened.
+#[contractevent(topics = ["resolution_challenge_opened"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionChallengeOpenedEvent {
+    /// Pool whose resolution is challenged.
+    pub pool_id: u64,
+    /// Address posting the challenge bond.
+    pub challenger: Address,
+    /// Bond amount posted (bounded by protocol limits).
+    pub bond: i128,
+    /// Ledger timestamp the challenge was opened.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenge bond is refunded to the challenger.
+///
+/// # When Emitted
+/// When the challenge succeeds (the proposed resolution is overturned) and the
+/// challenger's bond is returned in full.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose challenge succeeded.
+/// - `challenger` - Address receiving the refunded bond.
+/// - `amount` - Bond amount refunded.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["challenge_bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeBondRefundedEvent {
+    /// Pool whose challenge succeeded.
+    pub pool_id: u64,
+    /// Address receiving the refunded bond.
+    pub challenger: Address,
+    /// Bond amount refunded.
+    pub amount: i128,
+    /// Ledger timestamp of the refund.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenge bond is forfeited.
+///
+/// # When Emitted
+/// When a challenge is rejected (the proposed resolution stands) and the
+/// challenger's bond is forfeited according to the explicit economic rules.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose challenge was rejected.
+/// - `challenger` - Address whose bond was forfeited.
+/// - `amount` - Bond amount forfeited.
+/// - `recipient` - Address receiving the forfeited bond.
+/// - `timestamp` - Ledger timestamp of the forfeiture.
+#[contractevent(topics = ["challenge_bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeBondForfeitedEvent {
+    /// Pool whose challenge was rejected.
+    pub pool_id: u64,
+    /// Address whose bond was forfeited.
+    pub challenger: Address,
+    /// Bond amount forfeited.
+    pub amount: i128,
+    /// Address receiving the forfeited bond.
+    pub recipient: Address,
+    /// Ledger timestamp of the forfeiture.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenged resolution is settled as no-contest.
+///
+/// # When Emitted
+/// When the challenge-window rules determine the market cannot be resolved
+/// (e.g. unresolved dispute or invalid evidence) and the no-contest handling
+/// path is applied.
+///
+/// # Event Fields
+/// - `pool_id` - Pool settled as no-contest.
+/// - `challenger` - Address that opened the challenge, if any.
+/// - `bond_outcome` - Numeric outcome code for the bond
+///   (0=refunded, 1=forfeited, 2=no-bond).
+/// - `timestamp` - Ledger timestamp of the no-contest settlement.
+#[contractevent(topics = ["challenge_no_contest"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeNoContestEvent {
+    /// Pool settled as no-contest.
+    pub pool_id: u64,
+    /// Address that opened the challenge, if any.
+    pub challenger: Address,
+    /// Numeric outcome code for the bond.
+    pub bond_outcome: u32,
+    /// Ledger timestamp of the no-contest settlement.
+    pub timestamp: u64,
+}
+
+// ── Commit-Reveal Voting Events (#408) ───────────────────────────────────────
+
+/// Emitted when an oracle submits a vote commitment.
+///
+/// # When Emitted
+/// During the commit phase of a multi-oracle resolution round, after the
+/// commitment hash is validated and recorded for the voter.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being resolved.
+/// - `oracle` - Oracle address submitting the commitment.
+/// - `commitment` - 32-byte commitment hash of the vote.
+/// - `timestamp` - Ledger timestamp of the commitment.
+#[contractevent(topics = ["oracle_vote_committed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteCommittedEvent {
+    /// Pool being resolved.
+    pub pool_id: u64,
+    /// Oracle address submitting the commitment.
+    pub oracle: Address,
+    /// 32-byte commitment hash of the vote.
+    pub commitment: BytesN<32>,
+    /// Ledger timestamp of the commitment.
+    pub timestamp: u64,
+}
+
+/// Emitted when an oracle reveals a previously committed vote.
+///
+/// # When Emitted
+/// During the reveal phase, after the revealed vote matches the stored
+/// commitment and is counted toward quorum.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being resolved.
+/// - `oracle` - Oracle address revealing the vote.
+/// - `outcome` - Outcome index revealed by the oracle.
+/// - `timestamp` - Ledger timestamp of the reveal.
+#[contractevent(topics = ["oracle_vote_revealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteRevealedEvent {
+    /// Pool being resolved.
+    pub pool_id: u64,
+    /// Oracle address revealing the vote.
+    pub oracle: Address,
+    /// Outcome index revealed by the oracle.
+    pub outcome: u32,
+    /// Ledger timestamp of the reveal.
+    pub timestamp: u64,
+}
+
+/// Emitted when the reveal quorum is reached for a resolution round.
+///
+/// # When Emitted
+/// When the number of valid reveals meets the configured quorum threshold,
+/// allowing the resolution to be finalized deterministically.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose quorum was reached.
+/// - `outcome` - Winning outcome index determined by the reveals.
+/// - `reveal_count` - Number of valid reveals counted toward quorum.
+/// - `timestamp` - Ledger timestamp quorum was reached.
+#[contractevent(topics = ["oracle_vote_quorum_reached"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteQuorumReachedEvent {
+    /// Pool whose quorum was reached.
+    pub pool_id: u64,
+    /// Winning outcome index determined by the reveals.
+    pub outcome: u32,
+    /// Number of valid reveals counted toward quorum.
+    pub reveal_count: u32,
+    /// Ledger timestamp quorum was reached.
+    pub timestamp: u64,
+}
+
+/// Emitted when the reveal deadline passes without reaching quorum.
+///
+/// # When Emitted
+/// When the reveal phase deadline elapses and the reveal quorum was not met,
+/// triggering the deterministic recovery path for the resolution round.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose reveal quorum was missed.
+/// - `reveal_count` - Number of valid reveals received before the deadline.
+/// - `quorum_required` - Quorum threshold that was not met.
+/// - `timestamp` - Ledger timestamp of the missed-quorum recovery.
+#[contractevent(topics = ["oracle_vote_quorum_missed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteQuorumMissedEvent {
+    /// Pool whose reveal quorum was missed.
+    pub pool_id: u64,
+    /// Number of valid reveals received before the deadline.
+    pub reveal_count: u32,
+    /// Quorum threshold that was not met.
+    pub quorum_required: u32,
+    /// Ledger timestamp of the missed-quorum recovery.
+    pub timestamp: u64,
+}
+
 // ── Liquidity Accounting Events ──────────────────────────────────────────────
 //
 // Every liquidity accounting transition emits exactly one of the events below.
@@ -2877,5 +3270,438 @@ pub struct LiquidityReservesUpdatedEvent {
     /// Total shares outstanding after the transition.
     pub total_shares: i128,
     /// Ledger timestamp of the transition.
+    pub timestamp: u64,
+}
+
+// ── Stable Semantic Outcome Identifiers (Issue #409) ─────────────────────────
+//
+// Outcome identity is decoupled from positional indexes. Every outcome carries a
+// canonical `Symbol` identifier (`outcome_id`) that is stable across pool
+// reconfiguration and index reordering. Outcome-related events carry both the
+// legacy positional index (for backward compatibility with schema v1 consumers)
+// and the canonical `outcome_id`.
+
+/// Emitted when a pool registers its canonical outcome identifiers.
+///
+/// # When Emitted
+/// Inside `create_pool` after the outcome set is validated and persisted. The
+/// `outcome_ids` vector is positionally aligned with the pool's outcome options.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose outcomes were registered.
+/// - `outcome_ids` - Canonical semantic identifiers, one per outcome option.
+/// - `options_count` - Number of outcome options registered.
+/// - `timestamp` - Ledger timestamp of registration.
+#[contractevent(topics = ["outcome_id_registered"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutcomeIdRegisteredEvent {
+    /// Pool whose outcomes were registered.
+    pub pool_id: u64,
+    /// Canonical semantic identifiers, one per outcome option.
+    pub outcome_ids: Vec<Symbol>,
+    /// Number of outcome options registered.
+    pub options_count: u32,
+    /// Ledger timestamp of registration.
+    pub timestamp: u64,
+}
+
+// ── Claim Expiry & Unclaimed-Funds Disposition (Issue #410) ──────────────────
+//
+// Claim deadlines are explicit and monotonic. Outage extensions are recorded as
+// their own event so indexers can reconstruct the effective deadline without
+// replaying governance state. Residual funds after the deadline are swept only
+// through an explicit, governance-authorized event that records the conservation
+// proof inputs (`swept_amount` + `residual_after`).
+
+/// Emitted when a pool's claim deadline is set.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose claim deadline was set.
+/// - `claim_deadline` - Unix timestamp after which claims are no longer accepted.
+/// - `claim_window_seconds` - Configured claim window duration in seconds.
+/// - `timestamp` - Ledger timestamp of the update.
+#[contractevent(topics = ["claim_deadline_set"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineSetEvent {
+    /// Pool whose claim deadline was set.
+    pub pool_id: u64,
+    /// Unix timestamp after which claims are no longer accepted.
+    pub claim_deadline: u64,
+    /// Configured claim window duration in seconds.
+    pub claim_window_seconds: u64,
+    /// Ledger timestamp of the update.
+    pub timestamp: u64,
+}
+
+/// Emitted when a pool's claim deadline is extended due to an outage.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose claim deadline was extended.
+/// - `previous_deadline` - Claim deadline before the extension.
+/// - `new_deadline` - Claim deadline after the extension.
+/// - `extension_seconds` - Duration of the extension in seconds.
+/// - `reason` - Governance-supplied reason code for the extension.
+#[contractevent(topics = ["claim_deadline_extended"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineExtendedEvent {
+    /// Pool whose claim deadline was extended.
+    pub pool_id: u64,
+    /// Claim deadline before the extension.
+    pub previous_deadline: u64,
+    /// Claim deadline after the extension.
+    pub new_deadline: u64,
+    /// Duration of the extension in seconds.
+    pub extension_seconds: u64,
+    /// Governance-supplied reason code for the extension.
+    pub reason: Symbol,
+}
+
+/// Emitted when residual unclaimed funds are swept after the claim deadline.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose residual funds were swept.
+/// - `recipient` - Address receiving the swept funds.
+/// - `swept_amount` - Amount swept in this transition.
+/// - `residual_after` - Residual balance remaining after the sweep.
+/// - `deadline` - Claim deadline that authorized the sweep.
+/// - `timestamp` - Ledger timestamp of the sweep.
+#[contractevent(topics = ["residual_funds_swept"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidualFundsSweptEvent {
+    /// Pool whose residual funds were swept.
+    pub pool_id: u64,
+    /// Address receiving the swept funds.
+    pub recipient: Address,
+    /// Amount swept in this transition.
+    pub swept_amount: i128,
+    /// Residual balance remaining after the sweep.
+    pub residual_after: i128,
+    /// Claim deadline that authorized the sweep.
+    pub deadline: u64,
+    /// Ledger timestamp of the sweep.
+    pub timestamp: u64,
+}
+
+// ── Emergency Cancellation Compensation (Issue #414) ─────────────────────────
+//
+// Emergency cancellation settles every participant atomically. The canonical
+// event set below records the aggregate compensation summary plus the per-leg
+// refund, fee adjustment, and referral adjustment transitions so off-chain
+// observers can prove escrow conservation:
+// `sum(refunds) + sum(fee_adjustments) + sum(referral_adjustments) == escrow`.
+
+/// Emitted once per emergency cancellation summarizing the compensation plan.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `total_refunded` - Aggregate amount refunded to participants.
+/// - `total_fee_adjusted` - Aggregate protocol fee reversed or retained.
+/// - `total_referral_adjusted` - Aggregate referral reward reversed or retained.
+/// - `escrow_before` - Escrow balance before compensation.
+/// - `escrow_after` - Escrow balance after compensation.
+/// - `timestamp` - Ledger timestamp of the cancellation.
+#[contractevent(topics = ["emergency_cancel_compensation"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelCompensationEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Aggregate amount refunded to participants.
+    pub total_refunded: i128,
+    /// Aggregate protocol fee reversed or retained.
+    pub total_fee_adjusted: i128,
+    /// Aggregate referral reward reversed or retained.
+    pub total_referral_adjusted: i128,
+    /// Escrow balance before compensation.
+    pub escrow_before: i128,
+    /// Escrow balance after compensation.
+    pub escrow_after: i128,
+    /// Ledger timestamp of the cancellation.
+    pub timestamp: u64,
+}
+
+/// Emitted for each participant refund leg of an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `participant` - Address receiving the refund.
+/// - `outcome_id` - Canonical identifier of the outcome the stake was placed on.
+/// - `stake_amount` - Original stake amount.
+/// - `refund_amount` - Amount refunded to the participant.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["emergency_cancel_refund"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelRefundEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Address receiving the refund.
+    pub participant: Address,
+    /// Canonical identifier of the outcome the stake was placed on.
+    pub outcome_id: Symbol,
+    /// Original stake amount.
+    pub stake_amount: i128,
+    /// Amount refunded to the participant.
+    pub refund_amount: i128,
+
+// ── Creator Bond Events ──────────────────────────────────────────────────────
+//
+// Creator bonds are refundable deposits posted by a market creator when a
+// market is created. They are held in escrow for the lifetime of the market and
+// settled once the market reaches an objectively verifiable terminal outcome:
+//
+// - `creator_bond_posted`    — the creator's bond was escrowed at creation.
+// - `creator_bond_refunded`  — the bond was returned after a valid resolution.
+// - `creator_bond_forfeited` — the bond was slashed after an abandoned or
+//                              invalid market outcome.
+// - `creator_bond_appeal_opened`   — an appeal against a forfeiture was opened.
+// - `creator_bond_appeal_resolved` — an appeal was decided (upheld or reversed).
+//
+// Each payload carries `schema_version` (pinned to [`EVENT_SCHEMA_VERSION`]) so
+// indexers can decode historic vectors without guessing the layout, and the
+// `pool_id` so bond outcomes can be reconciled per originating market.
+
+/// Emitted when a market creator posts a refundable bond at market creation.
+///
+/// # When Emitted
+/// Inside the market creation path, after the creator's bond transfer into
+/// escrow has succeeded and the pool record has been persisted. The bond is
+/// refundable and is settled by exactly one of [`CreatorBondRefundedEvent`] or
+/// [`CreatorBondForfeitedEvent`] when the market reaches a terminal outcome.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool the bond is associated with.
+/// - `creator` - Address of the market creator that posted the bond.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount escrowed for this market.
+/// - `timestamp` - Ledger timestamp of the bond posting.
+#[contractevent(topics = ["creator_bond_posted"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondPostedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool the bond is associated with.
+    pub pool_id: u64,
+    /// Address of the market creator that posted the bond.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount escrowed for this market.
+    pub amount: i128,
+    /// Ledger timestamp of the bond posting.
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is refunded after a valid market resolution.
+///
+/// # When Emitted
+/// Inside the bond settlement path when the market resolved normally (or was
+/// canceled through a no-fault path) and the escrowed bond is returned to the
+/// creator. Emitted after the refund transfer succeeds.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond is being refunded.
+/// - `creator` - Address of the market creator receiving the refund.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount refunded.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["creator_bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondRefundedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond is being refunded.
+    pub pool_id: u64,
+    /// Address of the market creator receiving the refund.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount refunded.
+    pub amount: i128,
+    /// Ledger timestamp of the refund.
+    pub timestamp: u64,
+}
+
+/// Emitted when a protocol fee is adjusted during an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `treasury` - Treasury address affected by the adjustment.
+/// - `fee_before` - Fee amount before adjustment.
+/// - `fee_after` - Fee amount after adjustment.
+/// - `timestamp` - Ledger timestamp of the adjustment.
+#[contractevent(topics = ["emergency_cancel_fee_adjustment"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelFeeAdjustmentEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Treasury address affected by the adjustment.
+    pub treasury: Address,
+    /// Fee amount before adjustment.
+    pub fee_before: i128,
+    /// Fee amount after adjustment.
+    pub fee_after: i128,
+    /// Ledger timestamp of the adjustment.
+    pub timestamp: u64,
+}
+
+/// Emitted when a referral reward is adjusted during an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `referrer` - Referrer address affected by the adjustment.
+/// - `reward_before` - Referral reward before adjustment.
+/// - `reward_after` - Referral reward after adjustment.
+/// - `timestamp` - Ledger timestamp of the adjustment.
+#[contractevent(topics = ["emergency_cancel_referral_adjustment"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelReferralAdjustmentEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Referrer address affected by the adjustment.
+    pub referrer: Address,
+    /// Referral reward before adjustment.
+    pub reward_before: i128,
+    /// Referral reward after adjustment.
+    pub reward_after: i128,
+    /// Ledger timestamp of the adjustment.
+    pub timestamp: u64,
+}
+
+// ── Contract Capability Registry (Issue #416) ────────────────────────────────
+//
+// The capability registry is derived from the exact release artifact. It pins
+// the contract version, the event schema version, the supported entry points,
+// and the optional feature flags so integrations can reject mismatched deployed
+// code instead of probing behavior at runtime.
+
+/// Emitted when the contract publishes its capability registry.
+///
+/// # Event Fields
+/// - `contract_version` - Semantic version of the deployed contract artifact.
+/// - `event_schema_version` - Event schema version emitted by this artifact.
+/// - `entry_points` - Versioned entry point identifiers exposed by the artifact.
+/// - `features` - Optional feature flags enabled in the artifact.
+/// - `artifact_hash` - Hash of the release artifact the registry was derived from.
+#[contractevent(topics = ["capability_registry_published"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilityRegistryPublishedEvent {
+    /// Semantic version of the deployed contract artifact.
+    pub contract_version: Symbol,
+    /// Event schema version emitted by this artifact.
+    pub event_schema_version: u32,
+    /// Versioned entry point identifiers exposed by the artifact.
+    pub entry_points: Vec<Symbol>,
+    /// Optional feature flags enabled in the artifact.
+    pub features: Vec<Symbol>,
+    /// Hash of the release artifact the registry was derived from.
+    pub artifact_hash: BytesN<32>,
+}
+
+/// Emitted when a creator bond is forfeited after an abandoned or invalid market.
+///
+/// # When Emitted
+/// Inside the bond settlement path when the market reached an objectively
+/// verifiable failure outcome (e.g. abandoned before resolution, or declared
+/// invalid-oracle / no-contest through a creator-fault path) and the escrowed
+/// bond is slashed. Emitted after the forfeiture transfer succeeds.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond is being forfeited.
+/// - `creator` - Address of the market creator whose bond is forfeited.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount forfeited.
+/// - `reason` - Machine-readable reason code for the forfeiture.
+/// - `timestamp` - Ledger timestamp of the forfeiture.
+#[contractevent(topics = ["creator_bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondForfeitedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond is being forfeited.
+    pub pool_id: u64,
+    /// Address of the market creator whose bond is forfeited.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount forfeited.
+    pub amount: i128,
+    /// Machine-readable reason code for the forfeiture.
+    pub reason: u32,
+    /// Ledger timestamp of the forfeiture.
+    pub timestamp: u64,
+}
+
+/// Emitted when an appeal against a creator bond forfeiture is opened.
+///
+/// # When Emitted
+/// Inside the bond appeal path when an authorized party opens an appeal against
+/// a prior [`CreatorBondForfeitedEvent`]. The appeal is tracked until it is
+/// decided by [`CreatorBondAppealResolvedEvent`].
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond forfeiture is being appealed.
+/// - `appellant` - Address of the party opening the appeal.
+/// - `appeal_id` - Unique identifier of the appeal.
+/// - `timestamp` - Ledger timestamp of the appeal opening.
+#[contractevent(topics = ["creator_bond_appeal_opened"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondAppealOpenedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond forfeiture is being appealed.
+    pub pool_id: u64,
+    /// Address of the party opening the appeal.
+    pub appellant: Address,
+    /// Unique identifier of the appeal.
+    pub appeal_id: u64,
+    /// Ledger timestamp of the appeal opening.
+    pub timestamp: u64,
+}
+
+/// Emitted when an appeal against a creator bond forfeiture is resolved.
+///
+/// # When Emitted
+/// Inside the bond appeal resolution path when an authorized resolver decides a
+/// previously opened appeal. If the appeal is upheld the forfeiture stands; if
+/// it is reversed the bond is refunded to the creator.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond forfeiture was appealed.
+/// - `appeal_id` - Unique identifier of the resolved appeal.
+/// - `resolver` - Address of the party resolving the appeal.
+/// - `upheld` - Whether the original forfeiture was upheld (`true`) or reversed (`false`).
+/// - `timestamp` - Ledger timestamp of the appeal resolution.
+#[contractevent(topics = ["creator_bond_appeal_resolved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondAppealResolvedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond forfeiture was appealed.
+    pub pool_id: u64,
+    /// Unique identifier of the resolved appeal.
+    pub appeal_id: u64,
+    /// Address of the party resolving the appeal.
+    pub resolver: Address,
+    /// Whether the original forfeiture was upheld (`true`) or reversed (`false`).
+    pub upheld: bool,
+    /// Ledger timestamp of the appeal resolution.
     pub timestamp: u64,
 }

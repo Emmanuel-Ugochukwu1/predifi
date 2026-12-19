@@ -22,6 +22,10 @@ headers = []
 errors = []
 checked = 0
 found_evidence_table = False
+found_capability_registry = False
+registry_version = None
+registry_features = set()
+registry_limits = set()
 
 def cells(line):
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -89,6 +93,48 @@ for line_number, line in enumerate(lines, start=1):
             "workflow, or GitHub release"
         )
 
+# Capability registry section: must declare a version, limits, and feature flags
+# derived from the release artifact so integrations can pin against them.
+registry_heading = re.compile(r"^#{1,6}\s+.*capability\s+registry", re.IGNORECASE)
+version_pattern = re.compile(r"capability\s+registry\s+version\s*[:=]\s*`?v?(\d+\.\d+\.\d+)`?", re.IGNORECASE)
+feature_pattern = re.compile(r"^\s*[-*]\s*`?([a-z][a-z0-9_]*\.[a-z0-9_.]+)`?\s*[:=-]", re.IGNORECASE)
+limit_pattern = re.compile(r"^\s*[-*]\s*`?([a-z][a-z0-9_]*\.[a-z0-9_.]+)`?\s*[:=-]\s*`?\d+", re.IGNORECASE)
+
+in_registry_section = False
+for line in lines:
+    if registry_heading.match(line):
+        found_capability_registry = True
+        in_registry_section = True
+        continue
+    if in_registry_section and re.match(r"^#{1,6}\s+", line):
+        in_registry_section = False
+    if not in_registry_section:
+        continue
+
+    version_match = version_pattern.search(line)
+    if version_match:
+        registry_version = version_match.group(1)
+        continue
+
+    feature_match = feature_pattern.match(line)
+    if feature_match:
+        registry_features.add(feature_match.group(1).lower())
+        continue
+
+    limit_match = limit_pattern.match(line)
+    if limit_match:
+        registry_limits.add(limit_match.group(1).lower())
+
+if not found_capability_registry:
+    errors.append("no Capability Registry section was found")
+else:
+    if registry_version is None:
+        errors.append("capability registry section must declare a semver 'Capability Registry Version'")
+    if not registry_features:
+        errors.append("capability registry section must list at least one feature flag")
+    if not registry_limits:
+        errors.append("capability registry section must list at least one limit")
+
 if not found_evidence_table:
     errors.append("no compatibility table with a Validation Evidence column was found")
 elif checked == 0:
@@ -100,5 +146,10 @@ if errors:
         print(f"- {error}")
     sys.exit(1)
 
-print(f"Compatibility matrix validation passed ({checked} supported/deprecated entries).")
+print(
+    "Compatibility matrix validation passed "
+    f"({checked} supported/deprecated entries, "
+    f"capability registry v{registry_version}, "
+    f"{len(registry_features)} feature flags, {len(registry_limits)} limits)."
+)
 PY

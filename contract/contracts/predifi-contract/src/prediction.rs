@@ -54,7 +54,7 @@ use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 
 use crate::{
     calculate_claim_payout, calculate_referral_amount, DataKey, HighValuePredictionEvent,
-    MarketQuote, MarketState, OutcomeStakesUpdatedEvent, PayoutInput, Pool, Prediction,
+    MarketQuote, MarketState, OutcomeId, OutcomeStakesUpdatedEvent, PayoutInput, Pool, Prediction,
     PredictionBlockedDelistedEvent, PredictionPlacedEvent, PredifiContract, PredifiContractArgs,
     PredifiContractClient, PredifiError, ReferralPaidEvent, RefundClaimedEvent, RewardClaimedEvent,
     RoundingMode, SafeMath, SuspiciousDoubleClaimEvent, UserPredictionDetail, WinningsClaimedEvent,
@@ -102,6 +102,9 @@ impl PredifiContract {
         if outcome >= pool.options_count {
             return Err(PredifiError::InvalidOutcome);
         }
+        // Resolve the legacy positional index to the pool's canonical outcome
+        // identifier so quotes are keyed on stable identity.
+        let outcome_id = Self::resolve_outcome_id(&env, pool_id, &pool, outcome)?;
         if amount < pool.min_stake {
             return Err(PredifiError::StakeBelowMinimum);
         }
@@ -121,18 +124,7 @@ impl PredifiContract {
 
         // Read directly without extending TTL or migrating legacy storage: a
         // quote must not change persistent state or consume mutation budget.
-        let current_outcome_stake = if let Some(stakes) = env
-            .storage()
-            .persistent()
-            .get::<_, Vec<i128>>(&DataKey::OutStakes(pool_id))
-        {
-            stakes.get(outcome).unwrap_or(0)
-        } else {
-            env.storage()
-                .persistent()
-                .get::<_, i128>(&DataKey::OutStake(pool_id, outcome))
-                .unwrap_or(0)
-        };
+        let current_outcome_stake = Self::read_outcome_stake(&env, pool_id, outcome, &outcome_id);
         let projected_outcome_stake = current_outcome_stake
             .checked_add(amount)
             .ok_or(PredifiError::MaxAggregateStakeExceeded)?;
@@ -434,6 +426,17 @@ impl PredifiContract {
             soroban_sdk::panic_with_error!(&env, PredifiError::InvalidOutcome);
         }
 
+        // Resolve the positional index to the pool's canonical outcome
+        // identifier. The legacy index is retained alongside the stable id so
+        // existing storage and readers keep working.
+        let outcome_id = match Self::resolve_outcome_id(&env, pool_id, &pool, outcome) {
+            Ok(id) => id,
+            Err(e) => {
+                Self::exit_reentrancy_guard(&env);
+                soroban_sdk::panic_with_error!(&env, e);
+            }
+        };
+
         // --- INTERNAL CHECKS & EFFECTS ---
         // Validate: per-pool stake limits
         if amount < pool.min_stake {
@@ -530,6 +533,10 @@ impl PredifiContract {
                 existing_pred.outcome == outcome,
                 "Cannot change prediction outcome"
             );
+            assert!(
+                existing_pred.outcome_id == outcome_id,
+                "Cannot change prediction outcome"
+            );
             existing_pred.amount = existing_pred.amount.checked_add(amount).expect("overflow");
             env.storage().persistent().set(&pred_key, &existing_pred);
             Self::extend_persistent(&env, &pred_key);
@@ -548,9 +555,14 @@ impl PredifiContract {
                 Self::extend_persistent(&env, &vol_key);
             }
         } else {
-            env.storage()
-                .persistent()
-                .set(&pred_key, &Prediction { amount, outcome });
+            env.storage().persistent().set(
+                &pred_key,
+                &Prediction {
+                    amount,
+                    outcome,
+                    outcome_id: outcome_id.clone(),
+                },
+            );
             Self::extend_persistent(&env, &pred_key);
 
             // Store referrer on first prediction and track referred volume.
@@ -600,9 +612,16 @@ impl PredifiContract {
             .set(&last_prediction_key, &env.ledger().timestamp());
         Self::extend_persistent(&env, &last_prediction_key);
 
-        // Update outcome stake (INV-1) - using optimized batch storage
-        let _stakes =
-            Self::update_outcome_stake(&env, pool_id, outcome, amount, pool.options_count);
+        // Update outcome stake (INV-1) - using optimized batch storage. The
+        // canonical outcome id is updated alongside the legacy index.
+        let _stakes = Self::update_outcome_stake(
+            &env,
+            pool_id,
+            outcome,
+            &outcome_id,
+            amount,
+            pool.options_count,
+        );
 
         // --- INTERACTIONS ---
 
@@ -625,6 +644,7 @@ impl PredifiContract {
             user: user.clone(),
             amount,
             outcome,
+            outcome_id: outcome_id.clone(),
         }
         .publish(&env);
 
@@ -635,6 +655,7 @@ impl PredifiContract {
                 user,
                 amount,
                 outcome,
+                outcome_id,
                 threshold: HIGH_VALUE_THRESHOLD,
             }
             .publish(&env);
@@ -1127,6 +1148,7 @@ impl PredifiContract {
                 pool_id,
                 amount: prediction.amount,
                 user_outcome: prediction.outcome,
+                user_outcome_id: prediction.outcome_id.clone(),
                 pool_end_time: pool.end_time,
                 pool_state: pool.state,
                 pool_outcome: pool.outcome,
@@ -1134,5 +1156,61 @@ impl PredifiContract {
         }
 
         Ok(results)
+    }
+
+    /// Resolve a legacy positional outcome index into the pool's canonical
+    /// stable outcome identifier.
+    ///
+    /// Pools created before stable identifiers existed have no outcome id
+    /// table; for those the canonical id is derived deterministically from the
+    /// pool id and the positional index, so identity is stable across reads
+    /// without requiring a migration write.
+    pub(crate) fn resolve_outcome_id(
+        env: &Env,
+        pool_id: u64,
+        pool: &Pool,
+        outcome: u32,
+    ) -> Result<OutcomeId, PredifiError> {
+        if outcome >= pool.options_count {
+            return Err(PredifiError::InvalidOutcome);
+        }
+        if let Some(ids) = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<OutcomeId>>(&DataKey::OutcomeIds(pool_id))
+        {
+            if let Some(id) = ids.get(outcome) {
+                return Ok(id);
+            }
+        }
+        Ok(OutcomeId::legacy(pool_id, outcome))
+    }
+
+    /// Read the current stake for an outcome, preferring the canonical
+    /// outcome-id keyed entry and falling back to the legacy index storage.
+    pub(crate) fn read_outcome_stake(
+        env: &Env,
+        pool_id: u64,
+        outcome: u32,
+        outcome_id: &OutcomeId,
+    ) -> i128 {
+        if let Some(stake) = env
+            .storage()
+            .persistent()
+            .get::<_, i128>(&DataKey::OutcomeStakeById(pool_id, outcome_id.clone()))
+        {
+            return stake;
+        }
+        if let Some(stakes) = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<i128>>(&DataKey::OutStakes(pool_id))
+        {
+            return stakes.get(outcome).unwrap_or(0);
+        }
+        env.storage()
+            .persistent()
+            .get::<_, i128>(&DataKey::OutStake(pool_id, outcome))
+            .unwrap_or(0)
     }
 }

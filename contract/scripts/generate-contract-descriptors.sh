@@ -83,6 +83,55 @@ for contract in "${CONTRACTS[@]}"; do
     RAW_SIZE="$(wc -c < "${RAW_WASM}")"
     OPT_SIZE="$(wc -c < "${OPT_WASM}")"
 
+    # Derive the capability registry from the exact optimized release artifact
+    # (the same bytes that are deployed), so entry points, limits and feature
+    # flags can never drift from the shipped code.
+    CAPABILITIES_FILE="${OUTPUT_DIR}/${WASM}-capabilities.json"
+    CAPABILITIES_JSON="$("${CLI}" contract spec --wasm "${OPT_WASM}" --format json)"
+    if [[ -z "${CAPABILITIES_JSON}" ]] ||
+        ! printf '%s' "${CAPABILITIES_JSON}" | jq -e . >/dev/null 2>&1; then
+        echo "Error: failed to generate a valid JSON contract spec for ${WASM}." >&2
+        exit 1
+    fi
+
+    jq -n \
+        --arg contract "${WASM}" \
+        --arg version "${VERSION}" \
+        --arg registry_version "1" \
+        --arg artifact_sha256 "${OPT_SHA256}" \
+        --arg raw_sha256 "${RAW_SHA256}" \
+        --arg commit "${GIT_COMMIT}" \
+        --arg timestamp "${BUILD_TIMESTAMP}" \
+        --argjson spec "${CAPABILITIES_JSON}" \
+        '{
+          contract: $contract,
+          version: $version,
+          registry_version: $registry_version,
+          artifact: {
+            optimized_wasm_sha256: $artifact_sha256,
+            raw_wasm_sha256: $raw_sha256,
+            git_commit: $commit
+          },
+          entry_points: (
+            ($spec.functions // []) | map({
+              name: .name,
+              inputs: (.inputs // []),
+              outputs: (.outputs // [])
+            })
+          ),
+          limits: {
+            max_wasm_size_bytes: 262144,
+            max_entry_points: (($spec.functions // []) | length),
+            max_contract_spec_bytes: 65536
+          },
+          features: {
+            network_independent: true,
+            spec_format: "xdr-base64",
+            capability_registry: true
+          },
+          generated_at: $timestamp
+        }' > "${CAPABILITIES_FILE}"
+
     jq -n \
         --arg contract "${WASM}" \
         --arg version "${VERSION}" \
@@ -98,6 +147,7 @@ for contract in "${CONTRACTS[@]}"; do
         --arg raw_path "target/wasm32-unknown-unknown/release/${WASM}.wasm" \
         --arg optimized_path "target/wasm32-unknown-unknown/release/${WASM}_optimized.wasm" \
         --arg spec "${SPEC_BASE64}" \
+        --arg capabilities_path "${WASM}-capabilities.json" \
         --argjson raw_size "${RAW_SIZE}" \
         --argjson optimized_size "${OPT_SIZE}" \
         '{
@@ -133,10 +183,15 @@ for contract in "${CONTRACTS[@]}"; do
             encoding: "base64",
             data: $spec
           },
+          capability_registry: {
+            version: "1",
+            path: $capabilities_path,
+            artifact_sha256: $optimized_sha256
+          },
           network_independent: true,
           generation_provenance: {
             tool: "generate-contract-descriptors.sh",
-            generator_version: "1.0.0",
+            generator_version: "1.1.0",
             generated_at: $timestamp
           }
         }' > "${DESCRIPTOR_FILE}"
@@ -161,7 +216,8 @@ jq -s \
         version,
         schema_version,
         optimized_wasm_sha256: .artifacts.optimized_wasm.sha256,
-        spec_generated: (.spec.data != "")
+        spec_generated: (.spec.data != ""),
+        capability_registry: .capability_registry
       })
     }' "${OUTPUT_DIR}"/*-descriptor.json > "${INDEX_FILE}"
 

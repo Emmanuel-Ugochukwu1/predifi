@@ -21,6 +21,7 @@ export type LifecycleState =
   | 'resolved'
   | 'claimable'
   | 'claimed'
+  | 'claim_expired'
   | 'disputed'
   | 'cancelled';
 
@@ -90,10 +91,18 @@ const CATALOG: Record<LifecycleState, LifecycleExplanation> = {
   claimable: {
     state: 'claimable',
     label: 'Claimable',
-    description: 'The market is resolved and payouts are available to claim.',
-    remainingActions: 'You can claim your payout if you hold a winning position.',
-    nextTransition: 'The market will move to "Claimed" once you claim your payout.',
-    authoritativeSource: 'Payout calculation recorded on-chain by the market contract.',
+    description:
+      'The market is resolved and payouts are available to claim until the claim deadline. ' +
+      'If the claim window is extended because of a documented outage, the extended deadline is shown on the market.',
+    remainingActions:
+      'You can claim your payout if you hold a winning position. Claim before the deadline; ' +
+      'funds left unclaimed after the deadline are disposed of only through an explicit governance decision, ' +
+      'which is published on the market before any residual funds move.',
+    nextTransition:
+      'The market will move to "Claimed" once you claim your payout, or to "Claim expired" if the claim deadline passes.',
+    authoritativeSource:
+      'Payout calculation and claim deadline recorded on-chain by the market contract; ' +
+      'any outage extension or residual-fund disposition is recorded by the governance contract.',
     terminal: false,
   },
   claimed: {
@@ -103,6 +112,20 @@ const CATALOG: Record<LifecycleState, LifecycleExplanation> = {
     remainingActions: 'No further actions are required for this market.',
     nextTransition: 'This is a terminal state for your position; no further transitions are expected.',
     authoritativeSource: 'Claim transaction recorded on-chain by the market contract.',
+    terminal: true,
+  },
+  claim_expired: {
+    state: 'claim_expired',
+    label: 'Claim expired',
+    description:
+      'The claim deadline for this market has passed and the claim window is closed. ' +
+      'Any funds still unclaimed are held until governance records an explicit disposition decision.',
+    remainingActions:
+      'Claims are no longer accepted. You can review the published governance decision describing how residual funds are treated.',
+    nextTransition:
+      'This is a terminal state for claiming; residual funds move only once the governance decision is executed on-chain.',
+    authoritativeSource:
+      'Claim deadline recorded on-chain by the market contract and residual-fund disposition recorded by the governance contract.',
     terminal: true,
   },
   disputed: {
@@ -117,10 +140,17 @@ const CATALOG: Record<LifecycleState, LifecycleExplanation> = {
   cancelled: {
     state: 'cancelled',
     label: 'Cancelled',
-    description: 'The market has been cancelled and will not resolve to an outcome.',
-    remainingActions: 'You can claim a refund of your position if applicable.',
+    description:
+      'The market has been cancelled and will not resolve to an outcome. ' +
+      'Cancellation may be an emergency cancellation, in which case every participant is compensated atomically: ' +
+      'staked amounts are refunded, protocol fees are returned, and referral rewards are reversed so that ' +
+      'escrowed funds are fully conserved across all participants.',
+    remainingActions:
+      'You can claim a refund of your position if applicable. Refunds, fee returns, and referral reversals ' +
+      'are settled together in a single cancellation transaction, so no participant is paid at another\'s expense.',
     nextTransition: 'This is a terminal state; no further transitions are expected.',
-    authoritativeSource: 'Cancellation recorded on-chain by the market contract.',
+    authoritativeSource:
+      'Cancellation and its compensation breakdown recorded on-chain by the market contract.',
     terminal: true,
   },
 };

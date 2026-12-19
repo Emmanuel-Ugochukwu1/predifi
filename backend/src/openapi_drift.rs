@@ -16,6 +16,25 @@ use serde_json::Value;
 
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
+/// Optional schema keywords that may be present on documented responses but
+/// are not enforced by [`validate`]. Kept here so drift tests can assert that
+/// the specification does not rely on unsupported validation keywords.
+const SUPPORTED_KEYWORDS: [&str; 12] = [
+    "$ref",
+    "type",
+    "properties",
+    "required",
+    "items",
+    "oneOf",
+    "anyOf",
+    "allOf",
+    "enum",
+    "description",
+    "nullable",
+    "additionalProperties",
+];
+=======
+
 /// Extract the routes registered with `.route("path", <method router>)` in
 /// `source`, with `prefix` prepended to each path. Code after the first
 /// `#[cfg(test)]` is ignored.
@@ -232,6 +251,93 @@ pub fn documented_response<'a>(
         .get(status.to_string())
 }
 
+/// The documented request body schema for `method path`, if any.
+/// `path` is matched after [`normalize_path`].
+pub fn documented_request<'a>(
+    spec: &'a Value,
+    method: &str,
+    path: &str,
+) -> Option<&'a Value> {
+    let wanted = normalize_path(path);
+    let (_, item) = spec["paths"]
+        .as_object()?
+        .iter()
+        .find(|(p, _)| normalize_path(p) == wanted)?;
+    item.get(method.to_lowercase())?
+        .get("requestBody")?
+        .get("content")?
+        .get("application/json")?
+        .get("schema")
+}
+
+/// Collect every `(METHOD, path)` pair documented in `spec`, normalised with
+/// [`normalize_path`]. Used to detect routes that are documented but no longer
+/// registered, as well as the reverse.
+pub fn documented_routes(spec: &Value) -> BTreeSet<(String, String)> {
+    let mut routes = BTreeSet::new();
+    let Some(paths) = spec.get("paths").and_then(Value::as_object) else {
+        return routes;
+    };
+    for (path, item) in paths {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        for method in METHODS {
+            if item.contains_key(method) {
+                routes.insert((method.to_uppercase(), normalize_path(path)));
+            }
+        }
+    }
+    routes
+}
+
+/// Report schema keywords used in `schema` that [`validate`] does not
+/// understand, so drift checks fail loudly instead of silently skipping
+/// constraints (e.g. `pattern`, `minimum`, `format`).
+pub fn unsupported_keywords(schema: &Value) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    collect_unsupported(schema, &mut found);
+    found
+}
+
+fn collect_unsupported(schema: &Value, found: &mut BTreeSet<String>) {
+    match schema {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if !SUPPORTED_KEYWORDS.contains(&key.as_str())
+                    && !matches!(key.as_str(), "components" | "paths" | "schemas")
+                {
+                    found.insert(key.clone());
+                }
+                match key.as_str() {
+                    "properties" => {
+                        if let Value::Object(props) = value {
+                            for sub in props.values() {
+                                collect_unsupported(sub, found);
+                            }
+                        }
+                    }
+                    "items" | "additionalProperties" => collect_unsupported(value, found),
+                    "oneOf" | "anyOf" | "allOf" => {
+                        if let Value::Array(options) = value {
+                            for sub in options {
+                                collect_unsupported(sub, found);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_unsupported(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +416,53 @@ mod tests {
         let opt = json!({"$ref": "#/components/schemas/Opt"});
         assert!(validate(&spec, &opt, &json!({"n": null})).is_ok());
         assert!(validate(&spec, &opt, &json!({"n": "x"})).is_err());
+    }
+
+    #[test]
+    fn lists_documented_routes_and_request_schemas() {
+        let spec = json!({
+            "paths": {
+                "/api/v1/pools/{pool_id}": {
+                    "get": {"responses": {"200": {"description": "ok"}}},
+                    "post": {
+                        "requestBody": {
+                            "content": {"application/json": {"schema": {"type": "object"}}}
+                        },
+                        "responses": {"201": {"description": "created"}}
+                    }
+                },
+                "/api/v1/capabilities": {
+                    "get": {"responses": {"200": {"description": "ok"}}}
+                }
+            }
+        });
+        let routes = documented_routes(&spec);
+        let expected: BTreeSet<(String, String)> = [
+            ("GET", "/api/v1/pools/{}"),
+            ("POST", "/api/v1/pools/{}"),
+            ("GET", "/api/v1/capabilities"),
+        ]
+        .into_iter()
+        .map(|(m, p)| (m.to_string(), p.to_string()))
+        .collect();
+        assert_eq!(routes, expected);
+        assert!(documented_request(&spec, "POST", "/api/v1/pools/:id").is_some());
+        assert!(documented_request(&spec, "GET", "/api/v1/pools/:id").is_none());
+        assert!(documented_response(&spec, "GET", "/api/v1/capabilities", 200).is_some());
+    }
+
+    #[test]
+    fn flags_unsupported_schema_keywords() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "outcome_id": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+                "amount": {"type": "integer", "minimum": 0}
+            }
+        });
+        let found = unsupported_keywords(&schema);
+        assert!(found.contains("pattern"));
+        assert!(found.contains("minimum"));
+        assert!(!found.contains("properties"));
     }
 }

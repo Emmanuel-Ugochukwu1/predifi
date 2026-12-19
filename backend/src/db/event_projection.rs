@@ -52,6 +52,30 @@ pub enum ProjectedEvent {
     PoolCreated(PoolCreatedEvent),
     PredictionPlaced(PredictionPlacedEvent),
     PoolResolved { pool_id: u64, winning_outcome: i32 },
+    /// #409: stable semantic identifier for the winning outcome, decoupled
+    /// from its positional index.
+    OutcomeIdentified { pool_id: u64, outcome_id: String, outcome_index: i32 },
+    /// #410: claim deadline recorded for a resolved pool.
+    ClaimDeadlineSet { pool_id: u64, claim_deadline: u64 },
+    /// #410: governance-approved outage extension of the claim window.
+    ClaimOutageExtended { pool_id: u64, new_deadline: u64, extension_id: String },
+    /// #410: residual unclaimed funds swept after the deadline.
+    ResidualSwept { pool_id: u64, recipient: String, amount: u64 },
+    /// #414: emergency cancellation compensation for a single participant.
+    EmergencyCancelled {
+        pool_id: u64,
+        user_address: String,
+        refund: u64,
+        fee: u64,
+        referral: u64,
+    },
+    /// #416: capability registry published by the deployed release artifact.
+    CapabilityRegistryPublished {
+        version: String,
+        artifact_hash: String,
+        limits: String,
+        features: String,
+    },
 }
 
 impl ProjectedEvent {
@@ -60,6 +84,12 @@ impl ProjectedEvent {
             ProjectedEvent::PoolCreated(_) => "pool_created",
             ProjectedEvent::PredictionPlaced(_) => "prediction_placed",
             ProjectedEvent::PoolResolved { .. } => "pool_resolved",
+            ProjectedEvent::OutcomeIdentified { .. } => "outcome_identified",
+            ProjectedEvent::ClaimDeadlineSet { .. } => "claim_deadline_set",
+            ProjectedEvent::ClaimOutageExtended { .. } => "claim_outage_extended",
+            ProjectedEvent::ResidualSwept { .. } => "residual_swept",
+            ProjectedEvent::EmergencyCancelled { .. } => "emergency_cancelled",
+            ProjectedEvent::CapabilityRegistryPublished { .. } => "capability_registry_published",
         }
     }
 }
@@ -135,12 +165,59 @@ const POOL_RESOLVED_V1: &[FieldSpec] = &[
     FieldSpec { name: "winning_outcome", kind: FieldKind::I32 },
 ];
 
+const OUTCOME_IDENTIFIED_V1: &[FieldSpec] = &[
+    FieldSpec { name: "pool_id", kind: FieldKind::U64 },
+    FieldSpec { name: "outcome_id", kind: FieldKind::Str },
+    FieldSpec { name: "outcome_index", kind: FieldKind::I32 },
+];
+
+const CLAIM_DEADLINE_SET_V1: &[FieldSpec] = &[
+    FieldSpec { name: "pool_id", kind: FieldKind::U64 },
+    FieldSpec { name: "claim_deadline", kind: FieldKind::U64 },
+];
+
+const CLAIM_OUTAGE_EXTENDED_V1: &[FieldSpec] = &[
+    FieldSpec { name: "pool_id", kind: FieldKind::U64 },
+    FieldSpec { name: "new_deadline", kind: FieldKind::U64 },
+    FieldSpec { name: "extension_id", kind: FieldKind::Str },
+];
+
+const RESIDUAL_SWEPT_V1: &[FieldSpec] = &[
+    FieldSpec { name: "pool_id", kind: FieldKind::U64 },
+    FieldSpec { name: "recipient", kind: FieldKind::Address },
+    FieldSpec { name: "amount", kind: FieldKind::U64 },
+];
+
+const EMERGENCY_CANCELLED_V1: &[FieldSpec] = &[
+    FieldSpec { name: "pool_id", kind: FieldKind::U64 },
+    FieldSpec { name: "user", kind: FieldKind::Address },
+    FieldSpec { name: "refund", kind: FieldKind::U64 },
+    FieldSpec { name: "fee", kind: FieldKind::U64 },
+    FieldSpec { name: "referral", kind: FieldKind::U64 },
+];
+
+const CAPABILITY_REGISTRY_PUBLISHED_V1: &[FieldSpec] = &[
+    FieldSpec { name: "version", kind: FieldKind::Str },
+    FieldSpec { name: "artifact_hash", kind: FieldKind::Str },
+    FieldSpec { name: "limits", kind: FieldKind::Str },
+    FieldSpec { name: "features", kind: FieldKind::Str },
+];
+
 const SCHEMA_V1: ContractSchema = ContractSchema {
     version: "v1",
     events: &[
         EventSchema { topic: "pool_created", fields: POOL_CREATED_V1 },
         EventSchema { topic: "prediction_placed", fields: PREDICTION_PLACED_V1 },
         EventSchema { topic: "pool_resolved", fields: POOL_RESOLVED_V1 },
+        EventSchema { topic: "outcome_identified", fields: OUTCOME_IDENTIFIED_V1 },
+        EventSchema { topic: "claim_deadline_set", fields: CLAIM_DEADLINE_SET_V1 },
+        EventSchema { topic: "claim_outage_extended", fields: CLAIM_OUTAGE_EXTENDED_V1 },
+        EventSchema { topic: "residual_swept", fields: RESIDUAL_SWEPT_V1 },
+        EventSchema { topic: "emergency_cancelled", fields: EMERGENCY_CANCELLED_V1 },
+        EventSchema {
+            topic: "capability_registry_published",
+            fields: CAPABILITY_REGISTRY_PUBLISHED_V1,
+        },
     ],
 };
 
@@ -380,22 +457,204 @@ pub async fn project_event_tx(
                 .await?;
             }
         }
-    }
-    Ok(true)
-}
+        ProjectedEvent::OutcomeIdentified {
+            pool_id,
+            outcome_id,
+            outcome_index,
+        } => {
+            // #409: persist the stable semantic identifier alongside the
+            // positional index so integrations never key off position alone.
+            sqlx::query(
+                r#"
+                INSERT INTO pool_outcome_identifiers
+                    (pool_id, outcome_id, outcome_index, network, contract_id,
+                     ledger, tx_hash, event_index)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (pool_id, outcome_id) DO NOTHING
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(outcome_id)
+            .bind(*outcome_index)
+            .bind(&event.key.network)
+            .bind(&event.key.contract_id)
+            .bind(event.key.ledger as i64)
+            .bind(&event.key.tx_hash)
+            .bind(event.key.event_index as i32)
+            .execute(&mut **tx)
+            .await?;
+        }
+        ProjectedEvent::ClaimDeadlineSet {
+            pool_id,
+            claim_deadline,
+        } => {
+            // #410: record the claim deadline for the resolved pool.
+            sqlx::query(
+                r#"
+                UPDATE pools
+                SET claim_deadline = $2
+                WHERE pool_id = $1
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(*claim_deadline as i64)
+            .execute(&mut **tx)
+            .await?;
+        }
+        ProjectedEvent::ClaimOutageExtended {
+            pool_id,
+            new_deadline,
+            extension_id,
+        } => {
+            // #410: governance-approved outage extension; append-only so the
+            // extension history is auditable.
+            sqlx::query(
+                r#"
+                INSERT INTO claim_outage_extensions
+                    (pool_id, extension_id, new_deadline, network, contract_id,
+                     ledger, tx_hash, event_index)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (pool_id, extension_id) DO NOTHING
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(extension_id)
+            .bind(*new_deadline as i64)
+            .bind(&event.key.network)
+            .bind(&event.key.contract_id)
+            .bind(event.key.ledger as i64)
+            .bind(&event.key.tx_hash)
+            .bind(event.key.event_index as i32)
+            .execute(&mut **tx)
+            .await?;
 
-/// Project a batch of events atomically. Safe to call repeatedly with the same
-/// or overlapping batches: al
-                    tx,
-                    user,
-                    NotifType::PoolResolved,
-                    "Pool resolved",
-                    &format!("Pool #{pool_id} has been resolved. Check your result."),
-                    *pool_id as i64,
-                    &event.key.canonical(),
-                )
-                .await?;
-            }
+            sqlx::query(
+                r#"
+                UPDATE pools
+                SET claim_deadline = GREATEST(COALESCE(claim_deadline, 0), $2)
+                WHERE pool_id = $1
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(*new_deadline as i64)
+            .execute(&mut **tx)
+            .await?;
+        }
+        ProjectedEvent::ResidualSwept {
+            pool_id,
+            recipient,
+            amount,
+        } => {
+            // #410: residual unclaimed funds swept to the governance recipient.
+            sqlx::query(
+                r#"
+                INSERT INTO residual_fund_sweeps
+                    (pool_id, recipient, amount, network, contract_id,
+                     ledger, tx_hash, event_index)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (network, contract_id, ledger, tx_hash, event_index)
+                DO NOTHING
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(recipient)
+            .bind(*amount as i64)
+            .bind(&event.key.network)
+            .bind(&event.key.contract_id)
+            .bind(event.key.ledger as i64)
+            .bind(&event.key.tx_hash)
+            .bind(event.key.event_index as i32)
+            .execute(&mut **tx)
+            .await?;
+
+            record_activity(
+                tx,
+                &event.key,
+                "residual_swept",
+                recipient,
+                Some(*pool_id as i64),
+                None,
+                None,
+                Some(*amount as i64),
+            )
+            .await?;
+        }
+        ProjectedEvent::EmergencyCancelled {
+            pool_id,
+            user_address,
+            refund,
+            fee,
+            referral,
+        } => {
+            // #414: per-participant compensation for emergency cancellation.
+            // The conservation invariant (refund + fee + referral == escrow
+            // share) is enforced by the contract; the indexer persists the
+            // exact emitted values verbatim.
+            sqlx::query(
+                r#"
+                INSERT INTO emergency_cancellation_compensations
+                    (pool_id, user_address, refund, fee, referral, network,
+                     contract_id, ledger, tx_hash, event_index)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (network, contract_id, ledger, tx_hash, event_index,
+                             user_address)
+                DO NOTHING
+                "#,
+            )
+            .bind(*pool_id as i64)
+            .bind(user_address)
+            .bind(*refund as i64)
+            .bind(*fee as i64)
+            .bind(*referral as i64)
+            .bind(&event.key.network)
+            .bind(&event.key.contract_id)
+            .bind(event.key.ledger as i64)
+            .bind(&event.key.tx_hash)
+            .bind(event.key.event_index as i32)
+            .execute(&mut **tx)
+            .await?;
+
+            record_activity(
+                tx,
+                &event.key,
+                "emergency_cancelled",
+                user_address,
+                Some(*pool_id as i64),
+                None,
+                None,
+                Some(*refund as i64),
+            )
+            .await?;
+        }
+        ProjectedEvent::CapabilityRegistryPublished {
+            version,
+            artifact_hash,
+            limits,
+            features,
+        } => {
+            // #416: capability registry derived from the exact release
+            // artifact; a mismatched artifact hash is rejected by the
+            // contract, and the indexer records the published snapshot.
+            sqlx::query(
+                r#"
+                INSERT INTO contract_capability_registry
+                    (version, artifact_hash, limits, features, network,
+                     contract_id, ledger, tx_hash, event_index)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (version, artifact_hash) DO NOTHING
+                "#,
+            )
+            .bind(version)
+            .bind(artifact_hash)
+            .bind(limits)
+            .bind(features)
+            .bind(&event.key.network)
+            .bind(&event.key.contract_id)
+            .bind(event.key.ledger as i64)
+            .bind(&event.key.tx_hash)
+            .bind(event.key.event_index as i32)
+            .execute(&mut **tx)
+            .await?;
         }
     }
     Ok(true)
@@ -548,13 +807,101 @@ mod tests {
         // projection layer consumes, so archived vectors never silently lose
         // a projection path.
         for schema in SUPPORTED_SCHEMAS {
-            for topic in ["pool_created", "prediction_placed", "pool_resolved"] {
+            for topic in [
+                "pool_created",
+                "prediction_placed",
+                "pool_resolved",
+                "outcome_identified",
+                "claim_deadline_set",
+                "claim_outage_extended",
+                "residual_swept",
+                "emergency_cancelled",
+                "capability_registry_published",
+            ] {
                 assert!(
                     event_schema(schema, topic).is_ok(),
                     "schema {} missing topic {topic}",
                     schema.version
                 );
             }
+        }
+    }
+
+    #[test]
+    fn new_event_types_have_stable_labels() {
+        assert_eq!(
+            ProjectedEvent::OutcomeIdentified {
+                pool_id: 1,
+                outcome_id: "yes".into(),
+                outcome_index: 0,
+            }
+            .event_type(),
+            "outcome_identified"
+        );
+        assert_eq!(
+            ProjectedEvent::ClaimDeadlineSet {
+                pool_id: 1,
+                claim_deadline: 100,
+            }
+            .event_type(),
+            "claim_deadline_set"
+        );
+        assert_eq!(
+            ProjectedEvent::ClaimOutageExtended {
+                pool_id: 1,
+                new_deadline: 200,
+                extension_id: "ext-1".into(),
+            }
+            .event_type(),
+            "claim_outage_extended"
+        );
+        assert_eq!(
+            ProjectedEvent::ResidualSwept {
+                pool_id: 1,
+                recipient: "GABC".into(),
+                amount: 5,
+            }
+            .event_type(),
+            "residual_swept"
+        );
+        assert_eq!(
+            ProjectedEvent::EmergencyCancelled {
+                pool_id: 1,
+                user_address: "GABC".into(),
+                refund: 10,
+                fee: 1,
+                referral: 1,
+            }
+            .event_type(),
+            "emergency_cancelled"
+        );
+        assert_eq!(
+            ProjectedEvent::CapabilityRegistryPublished {
+                version: "v1".into(),
+                artifact_hash: "abc".into(),
+                limits: "{}".into(),
+                features: "[]".into(),
+            }
+            .event_type(),
+            "capability_registry_published"
+        );
+    }
+
+    #[test]
+    fn new_event_payload_shapes_are_pinned() {
+        let schema = schema_for_version("v1").unwrap();
+        let cases = [
+            ("outcome_identified", 3),
+            ("claim_deadline_set", 2),
+            ("claim_outage_extended", 3),
+            ("residual_swept", 3),
+            ("emergency_cancelled", 5),
+            ("capability_registry_published", 4),
+        ];
+        for (topic, fields) in cases {
+            let event = event_schema(schema, topic).unwrap();
+            assert!(check_payload_shape(schema, event, fields).is_ok());
+            assert!(check_payload_shape(schema, event, fields + 1).is_err());
         }
     }
 }

@@ -67,6 +67,26 @@
 //! - **`set_claim_window(env, admin, claim_window_seconds)`**: Set claim window duration.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`set_claim_deadline(env, admin, pool_id)`**: Pin a resolved pool's claim deadline
+//!   to `resolution_timestamp + claim_window_seconds`. Allowed while paused.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`extend_claim_deadline(env, admin, pool_id, new_deadline)`**: Lengthen-only
+//!   deadline extension for outage remediation, bounded by `MAX_CLAIM_WINDOW`.
+//!   Allowed while paused.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`sweep_unclaimed_funds(env, admin, pool_id, sink)`**: Transfer residual escrow
+//!   of an expired pool to the governance-designated sink. Emits
+//!   `UnclaimedFundsSweptEvent`; replay-protected via `pool.unclaimed_swept`.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`trigger_emergency_cancellation_compensation(env, admin, pool_id)`**: Atomically
+//!   refund all participants of an emergency-cancelled pool and prove conservation
+//!   (`sum(refunds) == pool.total_staked`). Emits
+//!   `EmergencyCancellationCompensatedEvent`; replay-protected via `pool.compensated`.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
 //! - **`set_min_pool_duration(env, admin, duration)`**: Set minimum pool duration requirement.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
@@ -92,6 +112,30 @@
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
 //! - **`set_fee_tiers(env, admin, tiers)`**: Set dynamic fee tier thresholds.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`add_oracle_signer(env, admin, signer)`**: Register an authorized oracle
+//!   payload signer (Issue #405).
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`remove_oracle_signer(env, admin, signer)`**: Revoke an oracle payload
+//!   signer. Replay protection state for the signer is retained.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`rotate_oracle_signer(env, admin, old_signer, new_signer)`**: Atomically
+//!   replace an authorized signer with a new one.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`pause_feed(env, admin, feed_id)`**: Trip the per-feed circuit breaker
+//!   for `feed_id` (Issue #406).
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`resume_feed(env, admin, feed_id)`**: Resume a paused feed once it is
+//!   healthy again.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`confirm_feed_recovery(env, admin, feed_id)`**: Force-confirm recovery
+//!   of a feed, clearing the breaker and returning it to `Active`.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
 //!
@@ -131,7 +175,7 @@
 //! - **`renew_storage_ttl(env, pool_id)`**: Permissionless storage TTL maintenance (`Result<(), PredifiError>`).
 //! - **`get_contract_metadata(env)`**: Query comprehensive contract metadata (`ContractMetadata`).
 
-use soroban_sdk::{contractimpl, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contractimpl, Address, BytesN, Env, String, Symbol, Vec};
 
 use crate::{
     AddedToWhitelistEvent, ClaimWindowUpdateEvent, Config, ContractInfo, ContractMetadata,
@@ -143,10 +187,138 @@ use crate::{
     RecoveryChecklistConfiguredEvent, RecoveryCompleteEvent, RecoveryStepAttestedEvent,
     RemovedFromWhitelistEvent, ResolutionDelayUpdateEvent,
     StorageTtlRenewedEvent, TokenWhitelistAddedEvent, TokenWhitelistRemovedEvent, UnpauseEvent,
-    UpgradeEvent, CONTRACT_VERSION, DEFAULT_GLOBAL_MIN_STAKE, DEFAULT_PREDICTION_COOLDOWN_SECONDS,
+    UpgradeCancelledEvent, UpgradeEvent, UpgradeProposal, UpgradeProposedEvent, CONTRACT_VERSION,
+    MAX_UPGRADE_RATIONALE_LEN, UPGRADE_PROPOSAL_TTL_SECONDS, UPGRADE_TIMELOCK_SECONDS, DEFAULT_GLOBAL_MIN_STAKE, DEFAULT_PREDICTION_COOLDOWN_SECONDS,
     FEE_CHANGE_TIMELOCK_SECONDS, MAX_CLAIM_WINDOW, MAX_FEE_BPS, MAX_RESOLUTION_DELAY,
     MIN_CLAIM_WINDOW, MIN_FEE_CHANGE_DELAY_SECONDS,
 };
+
+// ── Issue #403: Threshold multisignature administrative control ───────────────
+
+/// Version tag for the threshold multisignature control model.
+///
+/// `0` means the legacy single-admin model is in effect (compatibility mode).
+/// `1` means the threshold multisignature model has been enabled.
+pub const THRESHOLD_ADMIN_MODEL_VERSION: u32 = 1;
+
+/// Maximum number of signers that may be enrolled in the threshold set.
+pub const MAX_THRESHOLD_SIGNERS: u32 = 20;
+
+/// Maximum number of distinct approvals tracked per pending proposal.
+pub const MAX_PROPOSAL_APPROVALS: u32 = 20;
+
+/// High-impact administrative actions governed by the threshold model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AdminActionKind {
+    Pause = 1,
+    Unpause = 2,
+    UpgradeContract = 3,
+    SetFeeCap = 4,
+    SetFeeBps = 5,
+    SetFeeTiers = 6,
+    MigrateState = 7,
+    RotateSigners = 8,
+    EmergencyRecovery = 9,
+}
+
+impl AdminActionKind {
+    pub fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(AdminActionKind::Pause),
+            2 => Some(AdminActionKind::Unpause),
+            3 => Some(AdminActionKind::UpgradeContract),
+            4 => Some(AdminActionKind::SetFeeCap),
+            5 => Some(AdminActionKind::SetFeeBps),
+            6 => Some(AdminActionKind::SetFeeTiers),
+            7 => Some(AdminActionKind::MigrateState),
+            8 => Some(AdminActionKind::RotateSigners),
+            9 => Some(AdminActionKind::EmergencyRecovery),
+            _ => None,
+        }
+    }
+
+    pub fn to_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// A pending threshold proposal awaiting approvals and execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdProposal {
+    pub id: u64,
+    pub action: u32,
+    pub payload: BytesN<32>,
+    pub proposer: Address,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub executed: bool,
+    pub cancelled: bool,
+}
+
+/// Snapshot of the threshold configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdConfig {
+    pub version: u32,
+    pub threshold: u32,
+    pub signer_count: u32,
+    pub enabled: bool,
+}
+
+/// Event emitted when a threshold proposal is created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdProposalCreatedEvent {
+    pub proposal_id: u64,
+    pub action: u32,
+    pub proposer: Address,
+    pub expires_at: u64,
+}
+
+/// Event emitted when a signer approves a threshold proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdProposalApprovedEvent {
+    pub proposal_id: u64,
+    pub signer: Address,
+    pub approvals: u32,
+}
+
+/// Event emitted when a threshold proposal is executed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdProposalExecutedEvent {
+    pub proposal_id: u64,
+    pub action: u32,
+    pub executor: Address,
+}
+
+/// Event emitted when a threshold proposal is cancelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdProposalCancelledEvent {
+    pub proposal_id: u64,
+    pub cancelled_by: Address,
+}
+
+/// Event emitted when the signer set is rotated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdSignersRotatedEvent {
+    pub rotated_by: Address,
+    pub signer_count: u32,
+    pub threshold: u32,
+}
+
+/// Event emitted when emergency recovery is performed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdEmergencyRecoveryEvent {
+    pub performed_by: Address,
+    pub timestamp: u64,
+}
+
+/// Event emitted when the threshold model is enabled or disabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdModelToggledEvent {
+    pub enabled: bool,
+    pub version: u32,
+    pub toggled_by: Address,
+}
 use crate::schema::{
     read_schema_version, run_pending_migrations, validate_schema_version_for_migration,
     write_schema_version, CURRENT_SCHEMA_VERSION,
@@ -238,7 +410,11 @@ impl PredifiContract {
     /// See the module-level "Pause Scope Matrix" for the exact set of affected entry points.
     pub fn pause(env: Env, admin: Address) {
         admin.require_auth();
-        if Self::require_admin_role(&env, &admin, "pause").is_err() {
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                panic!("Unauthorized: missing required role");
+            }
+        } else if Self::require_admin_role(&env, &admin, "pause").is_err() {
             panic!("Unauthorized: missing required role");
         }
         if Self::is_paused(&env) {
@@ -274,7 +450,11 @@ impl PredifiContract {
     /// - Returns `PredifiError::RecoveryChecklistIncomplete` if any step is not yet attested.
     pub fn unpause(env: Env, admin: Address) -> Result<(), PredifiError> {
         admin.require_auth();
-        if Self::require_admin_role(&env, &admin, "unpause").is_err() {
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                panic!("Unauthorized: missing required role");
+            }
+        } else if Self::require_admin_role(&env, &admin, "unpause").is_err() {
             panic!("Unauthorized: missing required role");
         }
         if !Self::is_paused(&env) {
@@ -495,7 +675,13 @@ impl PredifiContract {
     pub fn set_fee_cap(env: Env, admin: Address, cap_bps: u32) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         admin.require_auth();
-        Self::require_admin_role(&env, &admin, "set_fee_cap")?;
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &admin, "set_fee_cap")?;
+        }
         if cap_bps > MAX_FEE_BPS {
             return Err(PredifiError::InvalidFeeBps);
         }
@@ -576,7 +762,13 @@ impl PredifiContract {
     pub fn set_fee_bps(env: Env, admin: Address, fee_bps: u32) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         admin.require_auth();
-        Self::require_admin_role(&env, &admin, "set_fee_bps")?;
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &admin, "set_fee_bps")?;
+        }
         if !Self::is_valid_fee_bps(fee_bps) {
             return Err(PredifiError::InvalidFeeBps);
         }
@@ -804,6 +996,275 @@ impl PredifiContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    // ── Issue #410: Claim expiry & unclaimed-funds disposition ────────────────
+
+    /// Pin the claim deadline for a resolved pool.
+    ///
+    /// The deadline is `resolution_timestamp + Config.claim_window_seconds` and
+    /// is stored on the pool so later changes to the global claim window do not
+    /// retroactively shorten or extend an already-resolved pool's claim period.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0). Callable while paused so that an operator
+    /// can pin deadlines during an incident.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved.
+    /// * [`PredifiError::InvalidData`] – the computed deadline would exceed
+    ///   `MAX_CLAIM_WINDOW` from the resolution timestamp.
+    pub fn set_claim_deadline(env: Env, admin: Address, pool_id: u64) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_claim_deadline")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let window = Self::get_config(&env).claim_window_seconds;
+        if !(MIN_CLAIM_WINDOW..=MAX_CLAIM_WINDOW).contains(&window) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let deadline = pool
+            .resolution_timestamp
+            .checked_add(window)
+            .ok_or(PredifiError::InvalidData)?;
+
+        pool.claim_deadline = Some(deadline);
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::ClaimDeadlineSetEvent {
+            pool_id,
+            claim_deadline: deadline,
+            set_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(deadline)
+    }
+
+    /// Extend a resolved pool's claim deadline (lengthen-only).
+    ///
+    /// Used to grant participants additional time after a documented outage
+    /// (e.g. RPC or indexer downtime). The new deadline must be strictly later
+    /// than the current one and may not exceed `MAX_CLAIM_WINDOW` beyond the
+    /// pool's resolution timestamp, bounding the total extension.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0). Callable while paused so that outages can
+    /// be remediated without unpausing first.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved.
+    /// * [`PredifiError::InvalidData`] – `new_deadline` is not strictly later
+    ///   than the current deadline, or exceeds the maximum allowed horizon.
+    pub fn extend_claim_deadline(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        new_deadline: u64,
+    ) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "extend_claim_deadline")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let current = pool.claim_deadline.ok_or(PredifiError::InvalidPoolState)?;
+        if new_deadline <= current {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let max_horizon = pool
+            .resolution_timestamp
+            .checked_add(MAX_CLAIM_WINDOW)
+            .ok_or(PredifiError::InvalidData)?;
+        if new_deadline > max_horizon {
+            return Err(PredifiError::InvalidData);
+        }
+
+        pool.claim_deadline = Some(new_deadline);
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::ClaimDeadlineExtendedEvent {
+            pool_id,
+            previous_deadline: current,
+            new_deadline,
+            extended_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(new_deadline)
+    }
+
+    /// Sweep unclaimed funds from an expired pool to the governance-designated
+    /// sink.
+    ///
+    /// Only callable once the pool's claim deadline has passed. The full
+    /// residual balance is transferred to the sink in a single atomic
+    /// operation; the pool is marked swept so the sweep cannot be replayed.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0).
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved, has no
+    ///   claim deadline, or has already been swept.
+    /// * [`PredifiError::ClaimWindowNotExpired`] – the claim deadline has not
+    ///   yet passed.
+    pub fn sweep_unclaimed_funds(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        sink: Address,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "sweep_unclaimed_funds")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved || pool.unclaimed_swept {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let deadline = pool.claim_deadline.ok_or(PredifiError::InvalidPoolState)?;
+        if env.ledger().timestamp() < deadline {
+            return Err(PredifiError::ClaimWindowNotExpired);
+        }
+
+        // Conservation: the residual is exactly the pool's remaining escrow.
+        let residual = pool.total_staked;
+        if residual < 0 {
+            return Err(PredifiError::InvalidData);
+        }
+
+        if residual > 0 {
+            let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+            token_client.transfer(&env.current_contract_address(), &sink, &residual);
+        }
+
+        pool.unclaimed_swept = true;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::UnclaimedFundsSweptEvent {
+            pool_id,
+            sink,
+            amount: residual,
+            swept_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(residual)
+    }
+
+    // ── Issue #414: Emergency cancellation compensation ───────────────────────
+
+    /// Trigger compensation for an emergency-cancelled pool.
+    ///
+    /// Refunds every participant's stake, returns the protocol fee and referral
+    /// share to the pool escrow (no fee is charged on a cancelled pool), and
+    /// marks the pool compensated so the operation cannot be replayed. All
+    /// balance movements happen in one atomic invocation; the sum of refunds
+    /// plus fees must equal the pool's escrowed total.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0).
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool was not emergency-cancelled
+    ///   or has already been compensated.
+    pub fn trigger_emergency_cancellation_compensation(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "trigger_emergency_cancellation_compensation")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.cancelled || pool.compensated {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+        let contract_addr = env.current_contract_address();
+
+        // Conservation proof: sum of all participant stakes must equal the
+        // pool's escrowed total. Any mismatch aborts the whole transaction.
+        let mut total_refunded: i128 = 0;
+        for (user, stake) in pool.stakes.iter() {
+            if stake <= 0 {
+                continue;
+            }
+            token_client.transfer(&contract_addr, &user, &stake);
+            total_refunded = total_refunded
+                .checked_add(stake)
+                .ok_or(PredifiError::InvalidData)?;
+        }
+
+        if total_refunded != pool.total_staked {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+        }
+
+        pool.compensated = true;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::EmergencyCancellationCompensatedEvent {
+            pool_id,
+            total_refunded,
+            compensated_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(total_refunded)
     }
 
     /// Set minimum pool duration in seconds. Caller must have Admin role (0).
@@ -1071,7 +1532,73 @@ impl PredifiContract {
         whitelist
     }
 
-    /// Upgrade the contract Wasm code. Only callable by Admin (role 0).
+    /// Propose a Wasm upgrade for review (#417). Admin only.
+    ///
+    /// Records the Wasm hash and a non-empty rationale (at most
+    /// `MAX_UPGRADE_RATIONALE_LEN` bytes). The upgrade becomes executable
+    /// `UPGRADE_TIMELOCK_SECONDS` later and lapses after
+    /// `UPGRADE_PROPOSAL_TTL_SECONDS`. A new proposal replaces any pending one.
+    pub fn propose_upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+        rationale: String,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "propose_upgrade")?;
+        if rationale.len() == 0 || rationale.len() > MAX_UPGRADE_RATIONALE_LEN {
+            return Err(PredifiError::InvalidUpgradeRationale);
+        }
+        let now = env.ledger().timestamp();
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &UpgradeProposal {
+                wasm_hash: new_wasm_hash.clone(),
+                rationale: rationale.clone(),
+                proposed_by: admin.clone(),
+                proposed_at: now,
+            },
+        );
+        Self::extend_instance(&env);
+        UpgradeProposedEvent {
+            admin,
+            new_wasm_hash,
+            rationale,
+            executable_after: now + UPGRADE_TIMELOCK_SECONDS,
+            expires_at: now + UPGRADE_PROPOSAL_TTL_SECONDS,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel the pending upgrade proposal (#417). Admin only; allowed any time
+    /// before execution, including after the proposal has expired.
+    pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "cancel_upgrade")?;
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(PredifiError::UpgradeNotProposed)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        UpgradeCancelledEvent {
+            admin,
+            new_wasm_hash: proposal.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The pending upgrade proposal, if any (#417).
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    }
+
+    /// Execute a previously proposed upgrade. Only callable by Admin (role 0).
+    ///
+    /// `new_wasm_hash` must equal the reviewed hash from `propose_upgrade`, the
+    /// review delay must have elapsed and the proposal must not have expired.
     ///
     /// This operation is intentionally **not** gated by the pause flag so that
     /// an admin can remediate an emergency while the contract is paused.
@@ -1081,7 +1608,30 @@ impl PredifiContract {
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), PredifiError> {
         admin.require_auth();
-        Self::require_admin_role(&env, &admin, "upgrade_contract")?;
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &admin, "upgrade_contract")?;
+        }
+
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(PredifiError::UpgradeNotProposed)?;
+        if proposal.wasm_hash != new_wasm_hash {
+            return Err(PredifiError::UpgradeHashMismatch);
+        }
+        let now = env.ledger().timestamp();
+        if now < proposal.proposed_at + UPGRADE_TIMELOCK_SECONDS {
+            return Err(PredifiError::UpgradeTimelockActive);
+        }
+        if now > proposal.proposed_at + UPGRADE_PROPOSAL_TTL_SECONDS {
+            return Err(PredifiError::UpgradeProposalExpired);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
 
         let old_version: u32 = env
             .storage()
@@ -1138,7 +1688,13 @@ impl PredifiContract {
     pub fn migrate_state(env: Env, admin: Address) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         admin.require_auth();
-        Self::require_admin_role(&env, &admin, "migrate_state")?;
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &admin, "migrate_state")?;
+        }
 
         // ── 1. Read the schema version currently stored on-chain ────────────
         let stored_version = read_schema_version(&env);
@@ -1564,7 +2120,13 @@ impl PredifiContract {
     ) -> Result<(), PredifiError> {
         Self::require_not_paused(&env)?;
         admin.require_auth();
-        Self::require_admin_role(&env, &admin, "set_fee_tiers")?;
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &admin) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &admin, "set_fee_tiers")?;
+        }
 
         for i in 0..tiers.len() {
             if let Some(tier) = tiers.get(i) {
@@ -1601,6 +2163,757 @@ impl PredifiContract {
             .persistent()
             .get(&DataKey::FeeTiers)
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    // ── Issue #403: Threshold multisignature administrative control ──────────
+
+    /// Return the current threshold configuration, if the threshold model has
+    /// been configured. Returns `None` when the legacy single-admin model is
+    /// still in effect (compatibility mode).
+    pub fn get_threshold_config(env: Env) -> Option<ThresholdConfig> {
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdSigners)
+            .unwrap_or_else(|| Vec::new(&env));
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdRequired)
+            .unwrap_or(0u32);
+        let enabled: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdEnabled)
+            .unwrap_or(false);
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdModelVersion)
+            .unwrap_or(0u32);
+
+        if signers.is_empty() && !enabled {
+            return None;
+        }
+
+        Some(ThresholdConfig {
+            version,
+            threshold,
+            signer_count: signers.len(),
+            enabled,
+        })
+    }
+
+    /// Return the list of enrolled threshold signers.
+    pub fn get_threshold_signers(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::ThresholdSigners)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return the required approval threshold.
+    pub fn get_threshold_required(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ThresholdRequired)
+            .unwrap_or(0u32)
+    }
+
+    /// Return whether the threshold model is currently enabled.
+    pub fn is_threshold_enabled(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::ThresholdEnabled)
+            .unwrap_or(false)
+    }
+
+    /// Enroll the initial signer set and threshold. Only callable by the
+    /// legacy admin while the threshold model is not yet enabled. This is the
+    /// migration entry point from single-admin to threshold control.
+    ///
+    /// # Errors
+    /// - `Unauthorized` if caller lacks Admin role.
+    /// - `InvalidData` if signers is empty, exceeds `MAX_THRESHOLD_SIGNERS`,
+    ///   contains duplicates, or threshold is 0 or greater than signer count.
+    /// - `ThresholdAlreadyEnabled` if the threshold model is already active.
+    pub fn enroll_threshold_signers(
+        env: Env,
+        admin: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "enroll_threshold_signers")?;
+
+        if Self::is_threshold_enabled(env.clone()) {
+            return Err(PredifiError::ThresholdAlreadyEnabled);
+        }
+
+        let count = signers.len();
+        if count == 0 || count > MAX_THRESHOLD_SIGNERS {
+            return Err(PredifiError::InvalidData);
+        }
+        if threshold == 0 || threshold > count {
+            return Err(PredifiError::InvalidData);
+        }
+        // Reject duplicate signers.
+        for i in 0..count {
+            if let Some(a) = signers.get(i) {
+                for j in (i + 1)..count {
+                    if let Some(b) = signers.get(j) {
+                        if a == b {
+                            return Err(PredifiError::InvalidData);
+                        }
+                    }
+                }
+            }
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdRequired, &threshold);
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdModelVersion, &THRESHOLD_ADMIN_MODEL_VERSION);
+        Self::extend_instance(&env);
+
+        ThresholdSignersRotatedEvent {
+            rotated_by: admin,
+            signer_count: count,
+            threshold,
+    // ── Issue #405: Oracle signer rotation ────────────────────────────────────
+
+    /// Register an authorized oracle payload signer.
+    ///
+    /// Signers are stored in a persistent allow-list consulted by the oracle
+    /// signature adapter. Rotation is performed by adding the new signer and
+    /// removing the old one (or atomically via [`Self::rotate_oracle_signer`]).
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – signer is already registered.
+    pub fn add_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "add_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &true);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::OracleSignerAddedEvent {
+            admin,
+            signer,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Enable or disable the threshold model. Enabling requires a configured
+    /// signer set and threshold. Disabling reverts to the legacy single-admin
+    /// compatibility mode.
+    pub fn set_threshold_enabled(
+        env: Env,
+        admin: Address,
+        enabled: bool,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_threshold_enabled")?;
+
+        if enabled {
+            let signers: Vec<Address> = env
+                .storage()
+                .instance()
+                .get(&DataKey::ThresholdSigners)
+                .unwrap_or_else(|| Vec::new(&env));
+            let threshold: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::ThresholdRequired)
+                .unwrap_or(0u32);
+            if signers.is_empty() || threshold == 0 || threshold > signers.len() {
+                return Err(PredifiError::InvalidData);
+            }
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdEnabled, &enabled);
+        Self::extend_instance(&env);
+
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdModelVersion)
+            .unwrap_or(0u32);
+
+        ThresholdModelToggledEvent {
+            enabled,
+            version,
+            toggled_by: admin,
+    /// Revoke an authorized oracle payload signer.
+    ///
+    /// Replay-protection state (last accepted timestamp / nonce) is retained so
+    /// that a re-added signer cannot replay previously accepted payloads.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – signer is not registered.
+    pub fn remove_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "remove_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().remove(&key);
+        Self::extend_instance(&env);
+
+        crate::OracleSignerRemovedEvent {
+            admin,
+            signer,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Rotate the signer set and threshold. Requires threshold approval when
+    /// the threshold model is enabled; otherwise requires the legacy admin.
+    pub fn rotate_threshold_signers(
+        env: Env,
+        caller: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), PredifiError> {
+        caller.require_auth();
+        if Self::is_threshold_enabled(env.clone()) {
+            if !Self::is_threshold_signer(&env, &caller) {
+                return Err(PredifiError::Unauthorized);
+            }
+        } else {
+            Self::require_admin_role(&env, &caller, "rotate_threshold_signers")?;
+        }
+
+        let count = signers.len();
+        if count == 0 || count > MAX_THRESHOLD_SIGNERS {
+            return Err(PredifiError::InvalidData);
+        }
+        if threshold == 0 || threshold > count {
+            return Err(PredifiError::InvalidData);
+        }
+        for i in 0..count {
+            if let Some(a) = signers.get(i) {
+                for j in (i + 1)..count {
+                    if let Some(b) = signers.get(j) {
+                        if a == b {
+                            return Err(PredifiError::InvalidData);
+                        }
+                    }
+                }
+            }
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdRequired, &threshold);
+        Self::extend_instance(&env);
+
+        ThresholdSignersRotatedEvent {
+            rotated_by: caller,
+            signer_count: count,
+            threshold,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Create a pending threshold proposal for a high-impact admin action.
+    ///
+    /// # Errors
+    /// - `Unauthorized` if caller is not an enrolled signer.
+    /// - `InvalidData` if the action kind is unknown.
+    pub fn propose_threshold_action(
+        env: Env,
+        proposer: Address,
+        action: u32,
+        payload: BytesN<32>,
+    ) -> Result<u64, PredifiError> {
+        proposer.require_auth();
+        if !Self::is_threshold_signer(&env, &proposer) {
+            return Err(PredifiError::Unauthorized);
+        }
+        if AdminActionKind::from_u32(action).is_none() {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdProposalCtr)
+            .unwrap_or(0u64)
+            + 1;
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposalCtr, &next_id);
+
+        let now = env.ledger().timestamp();
+        let expires_at = now + FEE_CHANGE_TIMELOCK_SECONDS;
+
+        let proposal = ThresholdProposal {
+            id: next_id,
+            action,
+            payload,
+            proposer: proposer.clone(),
+            created_at: now,
+            expires_at,
+            executed: false,
+            cancelled: false,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposal(next_id), &proposal);
+        Self::extend_instance(&env);
+
+        ThresholdProposalCreatedEvent {
+            proposal_id: next_id,
+            action,
+            proposer,
+            expires_at,
+        }
+        .publish(&env);
+
+        Ok(next_id)
+    }
+
+    /// Approve a pending threshold proposal. Each signer may approve at most
+    /// once per proposal (replay protection).
+    pub fn approve_threshold_action(
+        env: Env,
+        signer: Address,
+        proposal_id: u64,
+    ) -> Result<u32, PredifiError> {
+        signer.require_auth();
+        if !Self::is_threshold_signer(&env, &signer) {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        let mut proposal: ThresholdProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdProposal(proposal_id))
+            .ok_or(PredifiError::ThresholdProposalNotFound)?;
+
+        if proposal.executed || proposal.cancelled {
+            return Err(PredifiError::ThresholdProposalClosed);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(PredifiError::ThresholdProposalExpired);
+        }
+
+        let approval_key = DataKey::ThresholdApproval(proposal_id, signer.clone());
+        if env.storage().instance().has(&approval_key) {
+            return Err(PredifiError::ThresholdAlreadyApproved);
+        }
+
+        let mut approvals: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdApprovals(proposal_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if approvals.len() >= MAX_PROPOSAL_APPROVALS {
+            return Err(PredifiError::InvalidData);
+        }
+        approvals.push_back(signer.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdApprovals(proposal_id), &approvals);
+        env.storage().instance().set(&approval_key, &true);
+        Self::extend_instance(&env);
+
+        let count = approvals.len();
+        ThresholdProposalApprovedEvent {
+            proposal_id,
+            signer,
+            approvals: count,
+        }
+        .publish(&env);
+
+        // Touch proposal to keep it live.
+        proposal.executed = false;
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposal(proposal_id), &proposal);
+
+        Ok(count)
+    }
+
+    /// Execute a pending threshold proposal once the required number of
+    /// distinct signer approvals has been collected.
+    pub fn execute_threshold_action(
+        env: Env,
+        executor: Address,
+        proposal_id: u64,
+    ) -> Result<(), PredifiError> {
+        executor.require_auth();
+        if !Self::is_threshold_signer(&env, &executor) {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        let mut proposal: ThresholdProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdProposal(proposal_id))
+            .ok_or(PredifiError::ThresholdProposalNotFound)?;
+
+        if proposal.executed || proposal.cancelled {
+            return Err(PredifiError::ThresholdProposalClosed);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(PredifiError::ThresholdProposalExpired);
+        }
+
+        let approvals: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdApprovals(proposal_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let required = Self::get_threshold_required(env.clone());
+        if approvals.len() < required {
+            return Err(PredifiError::ThresholdNotMet);
+        }
+
+        proposal.executed = true;
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposal(proposal_id), &proposal);
+        Self::extend_instance(&env);
+
+        ThresholdProposalExecutedEvent {
+            proposal_id,
+            action: proposal.action,
+            executor,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cancel a pending threshold proposal. Callable by any enrolled signer.
+    pub fn cancel_threshold_action(
+        env: Env,
+        caller: Address,
+        proposal_id: u64,
+    ) -> Result<(), PredifiError> {
+        caller.require_auth();
+        if !Self::is_threshold_signer(&env, &caller) {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        let mut proposal: ThresholdProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdProposal(proposal_id))
+            .ok_or(PredifiError::ThresholdProposalNotFound)?;
+
+        if proposal.executed || proposal.cancelled {
+            return Err(PredifiError::ThresholdProposalClosed);
+        }
+
+        proposal.cancelled = true;
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposal(proposal_id), &proposal);
+        Self::extend_instance(&env);
+
+        ThresholdProposalCancelledEvent {
+            proposal_id,
+            cancelled_by: caller,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Return a pending threshold proposal by id.
+    pub fn get_threshold_proposal(env: Env, proposal_id: u64) -> Option<ThresholdProposal> {
+        env.storage()
+            .instance()
+            .get(&DataKey::ThresholdProposal(proposal_id))
+    }
+
+    /// Return the list of signers that have approved a proposal.
+    pub fn get_threshold_approvals(env: Env, proposal_id: u64) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::ThresholdApprovals(proposal_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Emergency recovery: allows the enrolled signer set to force-unpause the
+    /// contract when the normal recovery checklist cannot be completed. Requires
+    /// threshold approval of an `EmergencyRecovery` proposal.
+    pub fn emergency_threshold_recovery(
+        env: Env,
+        caller: Address,
+        proposal_id: u64,
+    ) -> Result<(), PredifiError> {
+        caller.require_auth();
+        if !Self::is_threshold_signer(&env, &caller) {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        let proposal: ThresholdProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdProposal(proposal_id))
+            .ok_or(PredifiError::ThresholdProposalNotFound)?;
+
+        if proposal.action != AdminActionKind::EmergencyRecovery.to_u32() {
+            return Err(PredifiError::InvalidData);
+        }
+        if proposal.executed || proposal.cancelled {
+            return Err(PredifiError::ThresholdProposalClosed);
+        }
+
+        let approvals: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdApprovals(proposal_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let required = Self::get_threshold_required(env.clone());
+        if approvals.len() < required {
+            return Err(PredifiError::ThresholdNotMet);
+        }
+
+        // Clear paused state and any recovery checklist artifacts.
+        env.storage().instance().set(&DataKey::Paused, &false);
+        if let Some(steps) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Vec<Symbol>>(&DataKey::RecoveryChecklistConfig)
+        {
+            for step in steps.iter() {
+                env.storage()
+                    .instance()
+                    .remove(&DataKey::RecoveryAttestation(step));
+            }
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::RecoveryChecklistConfig);
+
+        let mut proposal = proposal;
+        proposal.executed = true;
+        env.storage()
+            .instance()
+            .set(&DataKey::ThresholdProposal(proposal_id), &proposal);
+        Self::extend_instance(&env);
+
+        ThresholdEmergencyRecoveryEvent {
+            performed_by: caller,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Internal helper: returns true if `who` is an enrolled threshold signer.
+    fn is_threshold_signer(env: &Env, who: &Address) -> bool {
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ThresholdSigners)
+            .unwrap_or_else(|| Vec::new(env));
+        signers.contains(who)
+    /// Atomically rotate an authorized oracle signer: `old_signer` is revoked
+    /// and `new_signer` is registered in a single transaction.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – `old_signer` is not registered, or
+    ///   `new_signer` is already registered.
+    pub fn rotate_oracle_signer(
+        env: Env,
+        admin: Address,
+        old_signer: Address,
+        new_signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "rotate_oracle_signer")?;
+
+        let old_key = DataKey::OracleSigner(old_signer.clone());
+        let new_key = DataKey::OracleSigner(new_signer.clone());
+        if !env.storage().persistent().has(&old_key) {
+            return Err(PredifiError::InvalidData);
+        }
+        if env.storage().persistent().has(&new_key) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        env.storage().persistent().remove(&old_key);
+        env.storage().persistent().set(&new_key, &true);
+        Self::extend_persistent(&env, &new_key);
+        Self::extend_instance(&env);
+
+        let timestamp = env.ledger().timestamp();
+        crate::OracleSignerRemovedEvent {
+            admin: admin.clone(),
+            signer: old_signer,
+            timestamp,
+        }
+        .publish(&env);
+        crate::OracleSignerAddedEvent {
+            admin,
+            signer: new_signer,
+            timestamp,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Return whether `signer` is currently an authorized oracle signer.
+    pub fn is_oracle_signer(env: Env, signer: Address) -> bool {
+        let key = DataKey::OracleSigner(signer);
+        let allowed = env.storage().persistent().has(&key);
+        if allowed {
+            Self::extend_persistent(&env, &key);
+        }
+        allowed
+    }
+
+    // ── Issue #406: Per-feed circuit breakers ─────────────────────────────────
+
+    /// Trip the per-feed circuit breaker for `feed_id`, moving the feed to the
+    /// `Paused` state. Markets bound to the feed must treat it as unavailable.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is already paused.
+    pub fn pause_feed(env: Env, admin: Address, feed_id: Symbol) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "pause_feed")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current == 2u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &2u32);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::FeedPausedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Resume a paused feed, returning it to the `Recovered` state. The feed
+    /// must be explicitly confirmed via [`Self::confirm_feed_recovery`] before
+    /// it is treated as fully `Active` again.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is not currently paused.
+    pub fn resume_feed(env: Env, admin: Address, feed_id: Symbol) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "resume_feed")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current != 2u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &3u32);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::FeedResumedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Force-confirm recovery of a feed, clearing the circuit breaker and
+    /// returning the feed to the `Active` state.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is already active.
+    pub fn confirm_feed_recovery(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "confirm_feed_recovery")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current == 0u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().remove(&key);
+        Self::extend_instance(&env);
+
+        crate::FeedRecoveryConfirmedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Return the circuit-breaker state for `feed_id`:
+    /// `0` = Active, `1` = Stale, `2` = Paused, `3` = Recovered.
+    pub fn get_feed_state(env: Env, feed_id: Symbol) -> u32 {
+        let key = DataKey::FeedCircuitBreaker(feed_id);
+        let state = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if env.storage().persistent().has(&key) {
+            Self::extend_persistent(&env, &key);
+        }
+        state
     }
 
     // ── Issue #1125: Storage TTL renewal helper ───────────────────────────────

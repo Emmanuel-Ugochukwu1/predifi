@@ -12,6 +12,134 @@ use std::time::Duration;
 pub mod portfolio;
 pub mod v1;
 
+/// Default end-to-end request budget applied to every inbound request when no
+/// tighter budget is configured.
+pub const DEFAULT_REQUEST_BUDGET: Duration = Duration::from_secs(10);
+
+/// Request-scoped deadline propagated through middleware into handlers and
+/// downstream dependencies (Postgres, Redis, Soroban RPC).
+///
+/// The deadline is stored as an absolute `Instant` so that nested layers and
+/// spawned tasks observe the same budget rather than restarting it.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestDeadline {
+    deadline: tokio::time::Instant,
+}
+
+impl RequestDeadline {
+    /// Create a deadline `budget` from now.
+    pub fn after(budget: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+        }
+    }
+
+    /// Create a deadline from an absolute instant.
+    pub fn at(deadline: tokio::time::Instant) -> Self {
+        Self { deadline }
+    }
+
+    /// Absolute instant at which the request budget expires.
+    pub fn instant(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// Remaining budget, saturating at zero once expired.
+    pub fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// Whether the budget has already been exhausted.
+    pub fn is_expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Run `fut` under this deadline, cancelling it when the budget expires.
+    ///
+    /// Returns `Err(RequestTimeout)` if the deadline elapses first; the
+    /// abandoned future is dropped, cancelling any in-flight dependency work.
+    pub async fn run<F: std::future::Future>(&self, fut: F) -> Result<F::Output, RequestTimeout> {
+        match tokio::time::timeout_at(self.deadline, fut).await {
+            Ok(output) => Ok(output),
+            Err(_) => Err(RequestTimeout),
+        }
+    }
+}
+
+/// Marker error returned when a request budget expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestTimeout;
+
+impl std::fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request deadline exceeded")
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
+
+/// Stable, retryable error payload returned when a request budget expires.
+///
+/// The shape is intentionally fixed so clients can key retry logic off
+/// `code` and `retryable` without parsing free-form messages.
+pub fn timeout_error_body() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "error": "request deadline exceeded",
+        "code": "REQUEST_TIMEOUT",
+        "retryable": true,
+    }))
+}
+
+/// Middleware that attaches a [`RequestDeadline`] to every request and enforces
+/// it end-to-end.
+///
+/// The deadline is inserted into request extensions so handlers can propagate
+/// the remaining budget to Postgres, Redis and Soroban RPC calls. If the
+/// handler does not complete before the budget expires, the in-flight future is
+/// dropped (cancelling abandoned work) and a stable retryable `504` response is
+/// returned.
+pub async fn deadline_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let budget = request
+        .extensions()
+        .get::<RequestBudget>()
+        .map(|b| b.0)
+        .unwrap_or(DEFAULT_REQUEST_BUDGET);
+    let deadline = RequestDeadline::after(budget);
+
+    let mut request = request;
+    request.extensions_mut().insert(deadline);
+
+    match deadline.run(next.run(request)).await {
+        Ok(response) => response,
+        Err(RequestTimeout) => {
+            tracing::warn!(
+                code = "REQUEST_TIMEOUT",
+                "request deadline exceeded; abandoning in-flight work"
+            );
+            (axum::http::StatusCode::GATEWAY_TIMEOUT, timeout_error_body()).into_response()
+        }
+    }
+}
+
+/// Optional per-request budget override, inserted into request extensions by
+/// callers (e.g. tests or upstream gateways) before the deadline middleware.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestBudget(pub Duration);
+
+/// Apply the request deadline middleware to a router.
+pub fn with_deadline<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn(deadline_middleware))
+}
+
 /// Build the versioned API router without a database pool.
 ///
 /// All routes that require a database will return an error response at
@@ -34,7 +162,10 @@ pub fn router(
         .route("/healthz", get(health::liveness))
         .route("/readyz", get(health::readiness))
         .with_state(readiness)
-        .nest("/v1", v1::router(config, cache, redis, pool, metrics, event_bus))
+        .nest(
+            "/v1",
+            with_deadline(v1::router(config, cache, redis, pool, metrics, event_bus)),
+        )
 }
 
 /// Build the versioned API router with a live PostgreSQL connection pool.
@@ -60,7 +191,7 @@ pub fn router_with_db(
         .with_state(readiness)
         .nest(
             "/v1",
-            v1::router(config, cache, redis, Some(db), metrics, event_bus),
+            with_deadline(v1::router(config, cache, redis, Some(db), metrics, event_bus)),
         )
 }
 
@@ -575,5 +706,159 @@ mod tests {
             .await
             .expect("request failed");
         assert_eq!(over.status(), StatusCode::BAD_REQUEST, "offset over cap");
+    }
+
+    // ── Request deadlines (#419) ─────────────────────────────────────────────
+
+    /// The deadline middleware must attach a `RequestDeadline` to the request
+    /// extensions so handlers can propagate the remaining budget downstream.
+    #[tokio::test]
+    async fn deadline_middleware_propagates_deadline_to_handlers() {
+        use super::{deadline_middleware, RequestDeadline};
+        use axum::extract::Request;
+        use axum::middleware::Next;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc as StdArc;
+
+        static SAW_DEADLINE: AtomicBool = AtomicBool::new(false);
+
+        async fn handler(request: Request, _next: Next) -> axum::response::Response {
+            let deadline = request
+                .extensions()
+                .get::<RequestDeadline>()
+                .expect("deadline must be attached by middleware");
+            assert!(!deadline.is_expired(), "fresh deadline must not be expired");
+            assert!(
+                deadline.remaining() <= super::DEFAULT_REQUEST_BUDGET,
+                "remaining budget must not exceed the configured budget"
+            );
+            SAW_DEADLINE.store(true, Ordering::SeqCst);
+            StatusCode::OK.into_response()
+        }
+
+        let app = axum::Router::new()
+            .route("/probe", get(handler))
+            .layer(axum::middleware::from_fn(deadline_middleware));
+
+        let response = app.oneshot(get("/probe")).await.expect("request failed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(SAW_DEADLINE.load(Ordering::SeqCst));
+        let _ = StdArc::new(());
+    }
+
+    /// When the budget expires the in-flight handler future must be cancelled
+    /// (dropped) and a stable retryable 504 response returned.
+    #[tokio::test]
+    async fn deadline_middleware_cancels_abandoned_work_and_returns_retryable_error() {
+        use super::{deadline_middleware, RequestBudget};
+        use axum::extract::Request;
+        use axum::middleware::Next;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc as StdArc;
+
+        struct DropGuard(StdArc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = StdArc::new(AtomicBool::new(false));
+        let dropped_for_handler = dropped.clone();
+
+        async fn slow_handler(request: Request, _next: Next) -> axum::response::Response {
+            let _guard = DropGuard(dropped_for_handler);
+            // Simulate a slow dependency call that never completes in time.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            StatusCode::OK.into_response()
+        }
+
+        let app = axum::Router::new()
+            .route("/slow", get(slow_handler))
+            .layer(axum::middleware::from_fn(deadline_middleware));
+
+        let mut request = get("/slow");
+        request
+            .extensions_mut()
+            .insert(RequestBudget(std::time::Duration::from_millis(50)));
+
+        let started = Instant::now();
+        let response = app.oneshot(request).await.expect("request failed");
+        let elapsed = started.elapsed();
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "deadline must bound handler latency, took {elapsed:?}"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "abandoned handler future must be dropped on deadline expiry"
+        );
+
+        let body = body_string(response.into_body()).await;
+        let json: serde_json::Value = serde_json::from_str(&body).expect("valid json body");
+        assert_eq!(json["code"], "REQUEST_TIMEOUT");
+        assert_eq!(json["retryable"], true);
+        assert_eq!(json["error"], "request deadline exceeded");
+    }
+
+    /// `RequestDeadline::run` must cancel the wrapped future and surface the
+    /// marker timeout error once the budget is exhausted.
+    #[tokio::test]
+    async fn request_deadline_run_cancels_and_reports_timeout() {
+        use super::{RequestDeadline, RequestTimeout};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc as StdArc;
+
+        struct DropGuard(StdArc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = StdArc::new(AtomicBool::new(false));
+        let guard_flag = dropped.clone();
+
+        let deadline = RequestDeadline::after(std::time::Duration::from_millis(25));
+        let result = deadline
+            .run(async move {
+                let _guard = DropGuard(guard_flag);
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            })
+            .await;
+
+        assert_eq!(result, Err(RequestTimeout));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(deadline.is_expired());
+    }
+
+    /// A handler that completes within the budget must not be affected by the
+    /// deadline middleware.
+    #[tokio::test]
+    async fn deadline_middleware_allows_fast_handlers_to_complete() {
+        use super::{deadline_middleware, RequestBudget};
+        use axum::extract::Request;
+        use axum::middleware::Next;
+        use axum::response::IntoResponse;
+
+        async fn fast_handler(_request: Request, _next: Next) -> axum::response::Response {
+            StatusCode::OK.into_response()
+        }
+
+        let app = axum::Router::new()
+            .route("/fast", get(fast_handler))
+            .layer(axum::middleware::from_fn(deadline_middleware));
+
+        let mut request = get("/fast");
+        request
+            .extensions_mut()
+            .insert(RequestBudget(std::time::Duration::from_millis(500)));
+
+        let response = app.oneshot(request).await.expect("request failed");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

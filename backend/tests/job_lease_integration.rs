@@ -316,3 +316,23 @@ async fn dedupe_key_suppresses_duplicate_enqueue() {
     assert!(store.enqueue(&job).await.unwrap().is_some());
     assert!(store.enqueue(&job).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn shutdown_release_returns_job_without_burning_an_attempt() {
+    let Some(pool) = pool().await else { return };
+    let store = JobStore::new(pool.clone(), config(5_000));
+    let queue = "release_on_shutdown";
+    store
+        .enqueue(&NewJob::new(queue, "k", serde_json::json!({})).dedupe_key("release_on_shutdown_1"))
+        .await
+        .unwrap();
+    let job = store.claim(queue, "w-a").await.unwrap().expect("claimed");
+    assert_eq!(job.attempt, 1);
+    assert_eq!(store.release_leases("w-a").await.unwrap(), 1);
+    // Nothing left to release; other workers' leases are untouched.
+    assert_eq!(store.release_leases("w-a").await.unwrap(), 0);
+    let again = store.claim(queue, "w-b").await.unwrap().expect("reclaimed at once");
+    assert_eq!(again.attempt, 1);
+    assert!(again.fencing_token > job.fencing_token);
+    assert!(matches!(store.complete(&job).await, Err(LeaseError::Lost)));
+}

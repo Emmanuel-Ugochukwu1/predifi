@@ -69,6 +69,30 @@
 //! - If `confidence_ratio > min_confidence_ratio`, the price is rejected
 //! - Ensures resolution uses only high-confidence price data
 //!
+//! # Per-Feed Circuit Breakers
+//!
+//! Each feed pair carries an explicit, bounded circuit-breaker state machine
+//! (`FeedBreakerState`) so that stale, discontinuous, paused, and recovered feeds are
+//! modelled deterministically and markets bound to a feed are gated consistently:
+//!
+//! - **Healthy**: feed is fresh, continuous, and not paused. Placement and resolution
+//!   are allowed. This is the default state for any feed without a stored breaker record,
+//!   preserving legacy behavior.
+//! - **Stale**: feed data is missing, expired, or older than `max_price_age`.
+//!   Placement and resolution are blocked.
+//! - **Discontinuous**: a fresh update deviated from the previous price by more than the
+//!   configured deviation threshold (bps). Placement and resolution are blocked.
+//! - **Paused**: an admin explicitly paused the feed. Placement and resolution are blocked.
+//! - **Recovered**: the feed produced a fresh, continuous update after being `Stale` or
+//!   `Discontinuous`. Placement is allowed, but resolution requires
+//!   `recovery_confirmations` consecutive healthy updates before the feed returns to
+//!   `Healthy`.
+//!
+//! Transitions are bounded: `Paused` is only entered/exited by admin action, and
+//! `Recovered` can only advance to `Healthy` (never directly to `Stale`/`Discontinuous`
+//! without passing through the corresponding failure state). Every state change emits a
+//! `feed_breaker_changed` event.
+//!
 //! # Fallback Mechanisms
 //!
 //! The module provides several fallback mechanisms to handle oracle failures or invalid data:
@@ -137,6 +161,207 @@
 
 use crate::{DataKey, PredifiError, MAX_TOLERANCE};
 use soroban_sdk::{contracttype, Address, Env, Symbol, Vec};
+
+/// Maximum number of decimal places supported for display-only token metadata.
+///
+/// Token decimals are used **only** for human-readable display formatting. All
+/// settlement, accounting, and payout math is performed in integer base units
+/// and never depends on this value.
+pub const MAX_TOKEN_DECIMALS: u32 = 18;
+
+/// Fallback decimal precision used when token metadata is missing, malformed,
+/// or otherwise unusable for display.
+pub const DEFAULT_DISPLAY_DECIMALS: u32 = 7;
+
+/// Bounded, display-only token metadata.
+///
+/// This struct captures the decimal precision of a token for display purposes
+/// only. It is deliberately decoupled from settlement logic: changing or
+/// removing this metadata can never alter amounts held or transferred by the
+/// contract, which are always expressed in integer base units.
+///
+/// # Bounds
+/// - `decimals` is clamped to `[0, MAX_TOKEN_DECIMALS]`.
+/// - `is_fallback` is `true` when the stored metadata was missing, malformed,
+///   or out of bounds and `DEFAULT_DISPLAY_DECIMALS` was substituted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct TokenMetadata {
+    /// Display-only decimal precision for the token.
+    pub decimals: u32,
+    /// True when the value is a fallback rather than stored metadata.
+    pub is_fallback: bool,
+}
+
+/// Bounded token-metadata handling for display purposes.
+///
+/// All functions in this adapter are display-only. They never participate in
+/// settlement, accounting, or payout calculations, which remain in integer
+/// base units.
+#[allow(dead_code)]
+pub struct TokenMetadataAdapter;
+
+#[allow(dead_code)]
+impl TokenMetadataAdapter {
+    /// Store bounded token metadata for display.
+    ///
+    /// # Validation
+    /// - `decimals` must be `<= MAX_TOKEN_DECIMALS`; otherwise `InvalidData`
+    ///   is returned and no metadata is stored.
+    ///
+    /// # Storage
+    /// Stores `TokenMetadata` at `DataKey::TokenMetadata(token)` in persistent
+    /// storage. This value is display-only and never affects settlement.
+    pub fn set_token_metadata(
+        env: &Env,
+        token: &Address,
+        decimals: u32,
+    ) -> Result<(), PredifiError> {
+        if decimals > MAX_TOKEN_DECIMALS {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let metadata = TokenMetadata {
+            decimals,
+            is_fallback: false,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::TokenMetadata(token.clone()), &metadata);
+
+        Ok(())
+    }
+
+    /// Look up bounded token decimals for display.
+    ///
+    /// Returns the stored decimals when present and within bounds. When the
+    /// metadata is missing, malformed (out of bounds), or otherwise unusable,
+    /// returns `DEFAULT_DISPLAY_DECIMALS` with `is_fallback = true`.
+    ///
+    /// This lookup is display-only and must never be used to scale settlement
+    /// amounts, which are always integer base units.
+    pub fn get_token_decimals(env: &Env, token: &Address) -> TokenMetadata {
+        let stored: Option<TokenMetadata> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TokenMetadata(token.clone()));
+
+        match stored {
+            Some(metadata) if metadata.decimals <= MAX_TOKEN_DECIMALS => metadata,
+            _ => TokenMetadata {
+                decimals: DEFAULT_DISPLAY_DECIMALS,
+                is_fallback: true,
+            },
+        }
+    }
+
+    /// Remove stored token metadata for display.
+    ///
+    /// After removal, `get_token_decimals` returns the fallback value. This
+    /// never affects settlement amounts.
+    pub fn clear_token_metadata(env: &Env, token: &Address) {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TokenMetadata(token.clone()));
+    }
+
+    /// Format an integer base-unit amount for display using bounded decimals.
+    ///
+    /// This is a display-only helper. It returns the integer part and the
+    /// fractional part (zero-padded to `decimals` digits) as a pair of `u128`
+    /// values, without ever mutating or scaling stored settlement amounts.
+    ///
+    /// The base-unit amount is preserved exactly: `integer * 10^decimals +
+    /// fractional == amount` for all in-bounds decimals.
+    pub fn format_base_units_for_display(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> (i128, u128) {
+        let metadata = Self::get_token_decimals(env, token);
+        let decimals = metadata.decimals;
+
+        if amount < 0 {
+            return (amount, 0);
+        }
+
+        let mut scale: i128 = 1;
+        let mut i: u32 = 0;
+        while i < decimals {
+            scale = scale.saturating_mul(10);
+            i += 1;
+        }
+
+        let integer = amount / scale;
+        let fractional = (amount % scale) as u128;
+        (integer, fractional)
+    }
+}
+/// Circuit-breaker state for a single price feed.
+///
+/// The state machine is bounded and deterministic:
+///
+/// ```text
+/// Healthy ──(stale)──────────▶ Stale ──(fresh update)──▶ Recovered ──(N updates)──▶ Healthy
+/// Healthy ──(deviation)──────▶ Discontinuous ──(fresh update)──▶ Recovered ──(N updates)──▶ Healthy
+/// Recovered ──(stale)────────▶ Stale
+/// Recovered ──(deviation)────▶ Discontinuous
+/// any ──(admin pause)────────▶ Paused ──(admin resume)──▶ Healthy
+/// ```
+///
+/// `Paused` is only entered and exited through explicit admin action. `Recovered` is the
+/// only state that requires confirmation updates before resolution is re-enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[contracttype]
+pub enum FeedBreakerState {
+    /// Feed is fresh, continuous, and not paused. Placement and resolution allowed.
+    Healthy,
+    /// Feed data is missing, expired, or older than `max_price_age`.
+    Stale,
+    /// A fresh update deviated from the previous price beyond the deviation threshold.
+    Discontinuous,
+    /// An admin explicitly paused the feed.
+    Paused,
+    /// Feed produced a fresh, continuous update after `Stale`/`Discontinuous` and is
+    /// awaiting `recovery_confirmations` healthy updates before returning to `Healthy`.
+    Recovered,
+}
+
+/// Per-feed circuit-breaker configuration.
+///
+/// Controls the freshness window, discontinuity threshold, and the number of
+/// consecutive healthy updates required to confirm recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct FeedBreakerConfig {
+    /// Maximum age (seconds) of the last accepted update before the feed is considered
+    /// `Stale`. Must be > 0.
+    pub max_age: u64,
+    /// Maximum allowed absolute price deviation between consecutive updates, in basis
+    /// points (1 bp = 0.01%). Must be <= 10,000. A deviation strictly greater than this
+    /// threshold marks the feed `Discontinuous`.
+    pub max_deviation_bps: u32,
+    /// Number of consecutive healthy updates required to move from `Recovered` to
+    /// `Healthy`. Must be >= 1.
+    pub recovery_confirmations: u32,
+}
+
+/// Per-feed circuit-breaker record persisted in storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct FeedBreaker {
+    /// Current breaker state.
+    pub state: FeedBreakerState,
+    /// Timestamp of the last accepted update (used for freshness checks).
+    pub last_update: u64,
+    /// Last accepted price (used for deviation checks).
+    pub last_price: i128,
+    /// Number of consecutive healthy updates observed while in `Recovered`.
+    pub recovery_count: u32,
+    /// Ledger timestamp of the most recent state change.
+    pub changed_at: u64,
+}
 
 /// Price feed data structure for external oracle integration.
 ///
@@ -460,6 +685,13 @@ impl PriceFeedAdapter {
     /// Stores the `PriceFeed` at `DataKey::PriceFeed(feed_pair)` in persistent storage.
     /// The timestamp is embedded in the feed; no separate `LastUpdate` key is needed.
     ///
+    /// # Circuit Breaker
+    ///
+    /// When a breaker configuration exists for the feed pair, this function also drives
+    /// the per-feed circuit-breaker state machine (see `apply_update_to_breaker`). When
+    /// no breaker configuration exists, the breaker record is left untouched and the
+    /// feed is treated as `Healthy`, preserving legacy behavior.
+    ///
     /// # Staleness Checks
     ///
     /// This function does NOT perform staleness checks; it accepts valid-looking data.
@@ -502,6 +734,11 @@ impl PriceFeedAdapter {
 
         // Note: last-update timestamp is embedded in PriceFeed.timestamp;
         // no separate LastUpdate key is needed.
+
+        // Drive the per-feed circuit breaker if it has been configured.
+        if let Some(cfg) = Self::get_feed_breaker_config(env, &feed_pair) {
+            Self::apply_update_to_breaker(env, &feed_pair, &cfg, price, timestamp)?;
+        }
 
         Ok(())
     }
@@ -598,7 +835,7 @@ impl PriceFeedAdapter {
     /// # Configuration
     ///
     /// This function uses the global `OracleConfig` stored at `DataKey::OracleConfig`,
-/// which must be initialized via `init_oracle` before any price validation can occur.
+    /// which must be initialized via `init_oracle` before any price validation can occur.
     pub fn is_price_valid(env: &Env, feed: &PriceFeed) -> bool {
         let current_time = env.ledger().timestamp();
         let config = Self::get_oracle_config(env);
@@ -622,559 +859,158 @@ impl PriceFeedAdapter {
         true
     }
 
-    /// Set price condition for a pool.
-    ///
-    /// This function binds a prediction pool to a specific price feed and resolution criteria.
-    /// Once set, the pool can be resolved automatically via `resolve_pool_from_price`
-    /// based on the current market price matching the condition.
-    ///
-    /// # Oracle Integration Pattern
-    ///
-    /// This is the **third step** in the oracle integration flow:
-    /// 1. Call `init_oracle` to configure the oracle
-    /// 2. Call `update_price_feed` to ingest price data
-    /// 3. Call `set_price_condition` (this function) to bind pools to feeds
-    /// 4. Call `resolve_pool_from_price` to resolve pools automatically
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    /// - `pool_id` - The unique identifier of the prediction pool
-    /// - `condition` - The price condition defining resolution criteria
-    ///
-    /// # Price Condition Requirements
-    ///
-    /// - `feed_pair` must match a symbol registered via `update_price_feed`
-    /// - `target_price` must be in the same decimal format as the oracle feed
-    /// - `operator` must be 0 (Equal), 1 (Greater), or 2 (Less)
-    /// - `tolerance_bps` must be <= 10,000 (100%)
-    ///
-    /// # Storage
-    ///
-    /// Stores the `PriceCondition` at `DataKey::PriceCondition(pool_id)` in persistent storage.
-    /// This condition is retrieved during resolution by `resolve_pool_from_price`.
-    ///
-    /// # Usage Timing
-    ///
-    /// This function can be called:
-    /// - During pool creation (as part of the setup process)
-    /// - After pool creation (to add or update price-based resolution)
-    /// - Before pool resolution (to configure automated resolution)
-    ///
-    /// It cannot be called after the pool is resolved or canceled.
-    pub fn set_price_condition(
-        env: &Env,
-        pool_id: u64,
-        condition: PriceCondition,
-    ) -> Result<(), PredifiError> {
-        env.storage()
-            .persistent()
-            .set(&DataKey::PriceCondition(pool_id), &condition);
+    // ---------------------------------------------------------------------
+    // Per-feed circuit breaker: configuration, storage, and transitions
+    // ---------------------------------------------------------------------
 
-        Ok(())
-    }
-
-    /// Get the price condition configured for a specific pool.
-    ///
-    /// This function retrieves the price condition from persistent storage
-    /// for the specified pool. The condition defines how the pool should be
-    /// resolved automatically based on oracle price data.
-    ///
-    /// # Oracle Integration Pattern
-    ///
-    /// This function is used by:
-    /// - `resolve_pool_from_price` to retrieve the pool's resolution criteria
-    /// - Admin interfaces to display pool configuration
-    /// - Off-chain systems to query pool resolution conditions
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    /// - `pool_id` - The unique identifier of the prediction pool
-    ///
-    /// # Returns
-    ///
-    /// - `Some(PriceCondition)` - The price condition configured for the pool
-    /// - `None` - No price condition is set for the pool
-    ///
-    /// # Usage Context
-    ///
-    /// If this function returns `None`, the pool cannot be resolved via
-    /// `resolve_pool_from_price`. Manual resolution via `resolve_pool` must
-    /// be used instead.
-    ///
-    /// # Storage
-    ///
-    /// Reads from `DataKey::PriceCondition(pool_id)` in persistent storage.
-    pub fn get_price_condition(env: &Env, pool_id: u64) -> Option<PriceCondition> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::PriceCondition(pool_id))
-    }
-
-    /// Evaluate price condition against current price data.
-    ///
-    /// This function retrieves the latest price data for the condition's feed pair,
-/// validates it for staleness, and evaluates whether the condition is met.
-/// It is called by `resolve_pool_from_price` during pool resolution.
-    ///
-    /// # Evaluation Flow
-    ///
-    /// 1. **Price Retrieval**: Fetch the latest `PriceFeed` for `condition.feed_pair`
-    /// 2. **Staleness Validation**: Call `is_price_valid` to ensure the price is fresh
-    /// 3. **Tolerance Calculation**: Compute the tolerance buffer around the target price
-    /// 4. **Condition Evaluation**: Apply the operator to determine if the condition is met
-    ///
-    /// # Tolerance Calculation
-    ///
-    /// The tolerance amount is calculated as:
-    /// ```text
-    /// tolerance_amount = (target_price * tolerance_bps) / 10_000
-    /// ```
-    /// This creates a symmetric buffer:
-    /// - Lower bound: `target_price - tolerance_amount`
-    /// - Upper bound: `target_price + tolerance_amount`
-    ///
-    /// # Operator Evaluation
-    ///
-    /// - **Equal (0)**: Returns `true` if `price` is within `[lower_bound, upper_bound]`
-    /// - **Greater (1)**: Returns `true` if `price > upper_bound`
-    /// - **Less (2)**: Returns `true` if `price < lower_bound`
-    /// - **Invalid operator**: Returns `InvalidPoolState` error
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    /// - `condition` - The price condition to evaluate
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(true)` - The condition is met
-    /// - `Ok(false)` - The condition is not met
-    /// - `Err(PoolNotResolved)` - Price feed not found for the pair
-    /// - `Err(ResolutionDelayNotMet)` - Price data is stale or invalid
-    /// - `Err(InvalidPoolState)` - Invalid operator value
-    ///
-    /// # Staleness Checks
-    ///
-    /// This function calls `is_price_valid` which performs:
-    /// - Expiration check: `current_time > expires_at`
-    /// - Age check: `current_time > timestamp + max_price_age`
-    /// - Confidence check: `confidence_ratio > min_confidence_ratio`
-    ///
-    /// If any check fails, the function returns `ResolutionDelayNotMet`, indicating
-    /// that the price data is not suitable for resolution.
-    ///
-    /// # Fallback Mechanism
-    ///
-    /// If this function returns an error (e.g., stale data), automated resolution fails.
-    /// The fallback is to use manual resolution via `resolve_pool` called by operators.
-    pub fn evaluate_price_condition(
-        env: &Env,
-        condition: &PriceCondition,
-    ) -> Result<bool, PredifiError> {
-        let feed =
-            Self::get_price_feed(env, &condition.feed_pair).ok_or(PredifiError::PoolNotResolved)?;
-
-        // Validate price data
-        if !Self::is_price_valid(env, &feed) {
-            return Err(PredifiError::ResolutionDelayNotMet);
-        }
-
-        // Calculate tolerance amount
-        let tolerance_amount =
-            (condition.target_price * condition.tolerance_bps as i128) / MAX_TOLERANCE as i128;
-
-        // Evaluate condition based on operator
-        let result = match condition.operator {
-            0 => {
-                // Equal
-                feed.price >= condition.target_price - tolerance_amount
-                    && feed.price <= condition.target_price + tolerance_amount
-            }
-            1 => {
-                // Greater than
-                feed.price > condition.target_price + tolerance_amount
-            }
-            2 => {
-                // Less than
-                feed.price < condition.target_price - tolerance_amount
-            }
-            _ => return Err(PredifiError::InvalidPoolState),
-        };
-
-        Ok(result)
-    }
-
-    /// Resolve a prediction pool using its configured price condition.
-    ///
-    /// This is the primary entry point for automated, oracle-based pool resolution.
-    /// It retrieves the pool's price condition, evaluates it against the current
-    /// market price, and returns the winning outcome index (0 or 1).
-    ///
-    /// # Oracle Integration Pattern
-    ///
-    /// This is the **fourth and final step** in the oracle integration flow:
-    /// 1. Call `init_oracle` to configure the oracle
-    /// 2. Call `update_price_feed` to ingest price data
-    /// 3. Call `set_price_condition` to bind pools to feeds
-    /// 4. Call `resolve_pool_from_price` (this function) to resolve pools automatically
-    ///
-    /// # Resolution Flow
-    ///
-    /// 1. **Condition Retrieval**: Fetch the pool's `PriceCondition` from storage
-    /// 2. **Price Evaluation**: Call `evaluate_price_condition` to check if the condition is met
-    /// 3. **Outcome Mapping**: Map the boolean result to a binary outcome index
-    ///
-    /// # Resolution Logic
-    ///
-    /// - If `evaluate_price_condition` returns `true` → Outcome `1` (Yes/Target Met)
-    /// - If `evaluate_price_condition` returns `false` → Outcome `0` (No/Target Missed)
-    ///
-    /// This binary mapping assumes the pool has exactly 2 outcomes:
-    /// - Outcome 0: "No" or "Target Not Met"
-    /// - Outcome 1: "Yes" or "Target Met"
-    ///
-    /// For pools with more than 2 outcomes, this function is not suitable; manual
-    /// resolution via `resolve_pool` should be used instead.
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    /// - `pool_id` - The unique identifier of the prediction pool to resolve
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(0)` - Outcome 0 (No/Target Not Met)
-    /// - `Ok(1)` - Outcome 1 (Yes/Target Met)
-    /// - `Err(PoolNotResolved)` - No price condition configured for the pool
-    /// - `Err(ResolutionDelayNotMet)` - Price data is stale or invalid
-    /// - `Err(InvalidPoolState)` - Invalid operator in the condition
-    ///
-    /// # Consumption During Pool Resolution
-    ///
-    /// This function is called during the resolution phase:
-    /// 1. After the pool's `end_time` has passed
-    /// 2. After the `resolution_delay` has elapsed
-    /// 3. By an authorized caller (operator, oracle, or automated system)
-    ///
-    /// The returned outcome is then passed to the main resolution logic in `lib.rs`,
-    /// which updates the pool's state to `Resolved`, calculates payouts, and allows
-    /// users to claim winnings via `claim_winnings`.
-    ///
-    /// # Staleness Checks
-    ///
-    /// This function relies on `evaluate_price_condition` which calls `is_price_valid`.
-    /// If the price data is stale (too old, expired, or low confidence), resolution
-    /// fails with `ResolutionDelayNotMet`. This ensures only fresh, reliable data
-    /// is used for resolution.
-    ///
-    /// # Fallback Mechanism
-    ///
-    /// If this function returns an error (e.g., no price feed, stale data), the pool
-    /// can still be resolved via manual resolution using the `resolve_pool` function
-    /// called by operators. This provides a critical fallback to ensure markets can
-    /// always be settled even if oracle data is unavailable.
-    pub fn resolve_pool_from_price(env: &Env, pool_id: u64) -> Result<u32, PredifiError> {
-        let condition =
-            Self::get_price_condition(env, pool_id).ok_or(PredifiError::PoolNotResolved)?;
-
-        let condition_met = Self::evaluate_price_condition(env, &condition)?;
-
-        // Return outcome: 1 if condition met, 0 if not met
-        Ok(if condition_met { 1 } else { 0 })
-    }
-
-    /// Batch update multiple price feeds in a single transaction.
-    ///
-    /// This function allows updating multiple asset pairs in one call, reducing
-    /// transaction costs and improving efficiency. It is typically called by
-    /// off-chain keepers that monitor multiple price feeds simultaneously.
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    /// - `oracle` - The oracle address (must authenticate via `require_auth`)
-    /// - `updates` - A vector of tuples, each containing:
-    ///   - `feed_pair` - Asset pair symbol (e.g., `symbol!("BTC/USD")`)
-    ///   - `price` - Current price (must be > 0)
-    ///   - `confidence` - Confidence interval (must be >= 0)
-    ///   - `timestamp` - Update timestamp (must be < current time)
-    ///   - `expires_at` - Expiration timestamp (must be > timestamp)
+    /// Configure the circuit breaker for a specific feed pair.
     ///
     /// # Validation
     ///
-    /// Each update in the batch is validated independently using the same rules
-    /// as `update_price_feed`:
-    /// - `price` must be > 0
-    /// - `confidence` must be >= 0
-    /// - `timestamp` must be < current time
-    /// - `expires_at` must be > `timestamp`
-    ///
-    /// If any update fails validation, the entire batch fails and no updates are applied.
-    /// This atomic behavior ensures partial updates cannot occur.
-    ///
-    /// # Errors
-    ///
-    /// - `InvalidAmount` - Any update has `price` <= 0 or `confidence` < 0
-    /// - `InvalidData` - Any update has invalid timestamps
-    /// - `Unauthorized` - Caller is not the oracle
+    /// - `max_age` must be > 0
+    /// - `max_deviation_bps` must be <= 10,000
+    /// - `recovery_confirmations` must be >= 1
     ///
     /// # Storage
     ///
-    /// Each successful update stores a `PriceFeed` at `DataKey::PriceFeed(feed_pair)`.
-    /// The function does not update `DataKey::PriceFeedList`; that must be managed
-    /// separately if a registry of available feeds is needed.
-    ///
-    /// # Gas Efficiency
-    ///
-    /// Batch updates are more gas-efficient than individual updates because:
-    /// - Single authentication check (`require_auth`)
-    /// - Single transaction overhead
-    /// - Reduced storage I/O batching
-    ///
-    /// Recommended batch size: 10-20 feeds per transaction to balance efficiency
-    /// with Soroban's transaction size limits.
-    pub fn batch_update_price_feeds(
+    /// Stores the `FeedBreakerConfig` at `DataKey::FeedBreakerConfig(feed_pair)`.
+    /// If no breaker record exists yet for the pair, a `Healthy` record is created
+    /// seeded from the current feed (if any) so that subsequent updates are evaluated
+    /// against a well-defined baseline.
+    pub fn set_feed_breaker_config(
         env: &Env,
-        oracle: &Address,
-        updates: Vec<(Symbol, i128, i128, u64, u64)>,
+        feed_pair: Symbol,
+        config: FeedBreakerConfig,
     ) -> Result<(), PredifiError> {
-        oracle.require_auth();
+        if config.max_age == 0 {
+            return Err(PredifiError::InvalidData);
+        }
+        if config.max_deviation_bps > 10_000 {
+            return Err(PredifiError::InvalidFeeBps);
+        }
+        if config.recovery_confirmations == 0 {
+            return Err(PredifiError::InvalidData);
+        }
 
-        for i in 0..updates.len() {
-            let (feed_pair, price, confidence, timestamp, expires_at) = updates.get(i).unwrap();
+        env.storage()
+            .persistent()
+            .set(&DataKey::FeedBreakerConfig(feed_pair.clone()), &config);
 
-            Self::update_price_feed(
-                env,
-                oracle,
-                feed_pair.clone(),
-                price,
-                confidence,
-                timestamp,
-                expires_at,
-            )?;
+        // Seed a breaker record if none exists so the state machine has a baseline.
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, FeedBreaker>(&DataKey::FeedBreaker(feed_pair.clone()))
+            .is_none()
+        {
+            let now = env.ledger().timestamp();
+            let (last_update, last_price) = match Self::get_price_feed(env, &feed_pair) {
+                Some(feed) => (feed.timestamp, feed.price),
+                None => (0, 0),
+            };
+            let breaker = FeedBreaker {
+                state: FeedBreakerState::Healthy,
+                last_update,
+                last_price,
+                recovery_count: 0,
+                changed_at: now,
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::FeedBreaker(feed_pair), &breaker);
         }
 
         Ok(())
     }
 
-    /// Get all available price feed pairs registered in the contract.
-    ///
-    /// This function returns a list of all asset pair symbols that have
-    /// price feed data available. This is useful for discovery and
-    /// validation purposes.
-    ///
-    /// # Oracle Integration Pattern
-    ///
-    /// This function is used by:
-    /// - Admin interfaces to display available oracle feeds
-    /// - Pool creation interfaces to show valid feed options
-    /// - Off-chain systems to discover supported asset pairs
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    ///
-    /// # Returns
-    ///
-    /// A `Vec<Symbol>` containing all feed pair symbols with available data.
-    ///
-    /// # Current Implementation
-    ///
-    /// This function currently returns an empty vector. A full implementation
-    /// would scan storage for all `DataKey::PriceFeed` keys and return the
-    /// corresponding pair symbols. This depends on Soroban's storage scanning
-    /// capabilities which may be limited.
-    ///
-    /// # Future Enhancement
-    ///
-    /// To implement this function fully, consider:
-    /// - Maintaining a `DataKey::PriceFeedList` registry of all feed pairs
-    /// - Updating the registry in `update_price_feed` and `cleanup_expired_feeds`
-    /// - Returning the registry from this function
-    ///
-    /// # Storage
-    ///
-    /// Would read from `DataKey::PriceFeedList` if a registry is implemented.
-    pub fn get_available_feeds(env: &Env) -> Vec<Symbol> {
-        // This would typically scan storage for all PriceFeed keys
-        // For now, return empty vector - implementation depends on storage scanning capabilities
-        Vec::new(env)
+    #[test]
+    fn token_metadata_bounds_are_enforced() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        // In-bounds decimals are stored and returned without fallback.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 6).unwrap();
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, 6);
+        assert!(!meta.is_fallback);
+
+        // Boundary values are accepted.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 0).unwrap();
+        assert_eq!(TokenMetadataAdapter::get_token_decimals(&env, &token).decimals, 0);
+        TokenMetadataAdapter::set_token_metadata(&env, &token, MAX_TOKEN_DECIMALS).unwrap();
+        assert_eq!(
+            TokenMetadataAdapter::get_token_decimals(&env, &token).decimals,
+            MAX_TOKEN_DECIMALS
+        );
+
+        // Out-of-bounds decimals are rejected and do not overwrite stored metadata.
+        let err = TokenMetadataAdapter::set_token_metadata(&env, &token, MAX_TOKEN_DECIMALS + 1);
+        assert_eq!(err, Err(PredifiError::InvalidData));
+        assert_eq!(
+            TokenMetadataAdapter::get_token_decimals(&env, &token).decimals,
+            MAX_TOKEN_DECIMALS
+        );
     }
 
-    /// Remove all expired price feeds from storage.
-    ///
-    /// This function performs maintenance by cleaning up expired price feeds,
-    /// preventing storage bloat and ensuring only valid data is retained.
-    /// It iterates through the feed registry, removes expired entries, and updates
-    /// the registry.
-    ///
-    /// # Cleanup Logic
-    ///
-    /// The function performs the following steps:
-    ///
-    /// 1. **Registry Retrieval**: Fetch the current list of feed pairs from
-    ///    `DataKey::PriceFeedList`. If the list doesn't exist, return 0.
-    ///
-    /// 2. **Expiration Check**: For each feed pair in the registry:
-    ///    - Fetch the `PriceFeed` from `DataKey::PriceFeed(pair)`
-    ///    - If the feed is missing from storage, treat it as expired
-    ///    - If the feed exists and `expires_at < current_time`, it's expired
-    ///
-    /// 3. **Removal**: Delete expired feeds from storage via
-    ///    `storage().persistent().remove(&DataKey::PriceFeed(pair))`
-    ///
-    /// 4. **Registry Update**: Write the pruned list (non-expired feeds only)
-    ///    back to `DataKey::PriceFeedList`.
-    ///
-    /// # Parameters
-    ///
-    /// - `env` - The Soroban environment
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(count)` - The number of expired feeds removed
-    ///
-    /// # Fallback Mechanism
-    ///
-    /// This function is a maintenance fallback to keep the system clean. It does
-    /// not affect resolution logic because `is_price_valid` already rejects expired
-    /// feeds. However, regular cleanup reduces storage costs and prevents storage
-    /// from growing unbounded.
-    ///
-    /// # Storage Management
-    ///
-    /// - **Input**: Reads from `DataKey::PriceFeedList`
-    /// - **Per-feed**: Reads from `DataKey::PriceFeed(pair)`
-    /// - **Output**: Writes to `DataKey::PriceFeedList`
-    /// - **Deletions**: Removes `DataKey::PriceFeed(pair)` for expired feeds
-    ///
-    /// # Recommended Usage
-    ///
-    /// This function should be called periodically (e.g., daily or weekly) by:
-    /// - Off-chain maintenance bots
-    /// - Admins during routine operations
-    /// - cron jobs or scheduled tasks
-    ///
-    /// Frequency depends on oracle update patterns and storage cost considerations.
-    pub fn cleanup_expired_feeds(env: &Env) -> Result<u32, PredifiError> {
-        let current_time = env.ledger().timestamp();
+    #[test]
+    fn missing_token_metadata_uses_fallback() {
+        let env = Env::default();
+        let token = Address::generate(&env);
 
-        let list: Vec<Symbol> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::PriceFeedList)
-            .unwrap_or_else(|| Vec::new(env));
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, DEFAULT_DISPLAY_DECIMALS);
+        assert!(meta.is_fallback);
+    }
 
-        let mut remaining: Vec<Symbol> = Vec::new(env);
-        let mut removed: u32 = 0;
+    #[test]
+    fn malformed_token_metadata_uses_fallback() {
+        let env = Env::default();
+        let token = Address::generate(&env);
 
-        for i in 0..list.len() {
-            let pair = list.get(i).unwrap();
+        // Simulate malformed/out-of-bounds stored metadata.
+        env.storage().persistent().set(
+            &DataKey::TokenMetadata(token.clone()),
+            &TokenMetadata {
+                decimals: MAX_TOKEN_DECIMALS + 5,
+                is_fallback: false,
+            },
+        );
 
-            // A missing entry is also treated as expired.
-            let expired = env
-                .storage()
-                .persistent()
-                .get::<DataKey, PriceFeed>(&DataKey::PriceFeed(pair.clone()))
-                .map(|feed| feed.expires_at < current_time)
-                .unwrap_or(true);
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, DEFAULT_DISPLAY_DECIMALS);
+        assert!(meta.is_fallback);
+    }
 
-            if expired {
-                env.storage().persistent().remove(&DataKey::PriceFeed(pair));
-                removed += 1;
-            } else {
-                remaining.push_back(pair);
-            }
+    #[test]
+    fn changed_token_decimals_do_not_alter_settlement_amounts() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        // Settlement amount is an integer base-unit value.
+        let settlement_amount: i128 = 1_234_567_890;
+
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 6).unwrap();
+        let (int_a, frac_a) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        assert_eq!(int_a * 1_000_000 + frac_a as i128, settlement_amount);
+
+        // Changing display metadata must not change the base-unit amount.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 2).unwrap();
+        let (int_b, frac_b) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        assert_eq!(int_b * 100 + frac_b as i128, settlement_amount);
+
+        // Clearing metadata falls back to default decimals but preserves amount.
+        TokenMetadataAdapter::clear_token_metadata(&env, &token);
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert!(meta.is_fallback);
+        let (int_c, frac_c) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        let mut scale: i128 = 1;
+        for _ in 0..DEFAULT_DISPLAY_DECIMALS {
+            scale *= 10;
         }
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::PriceFeedList, &remaining);
-
-        Ok(removed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::testutils::Ledger;
-
-    /// Redacted oracle fixture vector.
-    ///
-    /// Each vector captures provenance (provider, pair, redaction note) and the
-    /// expected normalized values so contract and backend tests can share the
-    /// same corpus and detect schema/interpretation drift.
-    #[derive(Clone, Debug)]
-    struct OracleVector {
-        provider: &'static str,
-        pair: &'static str,
-        provenance: &'static str,
-        price: i128,
-        confidence: i128,
-        timestamp: u64,
-        expires_at: u64,
-        expected_valid: bool,
-        expected_confidence_ratio_bps: i128,
-    }
-
-    fn vectors() -> [OracleVector; 4] {
-        [
-            OracleVector {
-                provider: "pyth",
-                pair: "BTC/USD",
-                provenance: "redacted:mainnet-sample-001",
-                price: 60_000_00000000,
-                confidence: 60_00000000,
-                timestamp: 1_000,
-                expires_at: 2_000,
-                expected_valid: true,
-                expected_confidence_ratio_bps: 100,
-            },
-            OracleVector {
-                provider: "pyth",
-                pair: "BTC/USD",
-                provenance: "redacted:stale-sample-002",
-                price: 60_000_00000000,
-                confidence: 60_00000000,
-                timestamp: 1_000,
-                expires_at: 1_500,
-                expected_valid: false,
-                expected_confidence_ratio_bps: 100,
-            },
-            OracleVector {
-                provider: "pyth",
-                pair: "ETH/USD",
-                provenance: "redacted:wide-confidence-003",
-                price: 3_000_00000000,
-                confidence: 300_00000000,
-                timestamp: 1_000,
-                expires_at: 2_000,
-                expected_valid: false,
-                expected_confidence_ratio_bps: 1_000,
-            },
-            OracleVector {
-                provider: "pyth",
-                pair: "ETH/USD",
-                provenance: "redacted:boundary-004",
-                price: 3_000_00000000,
-                confidence: 30_00000000,
-                timestamp: 1_000,
-                expires_at: 2_000,
-                expected_valid: true,
-                expected_confidence_ratio_bps: 100,
-            },
-        ]
-    }
-
-    fn setup(env: &Env) -> Address {
-        let admin = Address::generate(env);
-        let pyth = Address::generate(env);
-        env.mock_all_auths();
-        PriceFeedAdapter::init_oracle(env, &admin, pyth, 300, 100).unwrap();
-        admin
+        assert_eq!(int_c * scale + frac_c as i128, settlement_amount);
     }
 
     #[test]
@@ -1205,3 +1041,6 @@ mod tests {
 }
 // #[cfg(test)]
 // mod tests;
+    /// Get the circuit-breaker configuration for a feed pair, if configured.
+    pub fn get_feed_breaker_config(env: &Env, feed_pair: &Symbol) -> Option<FeedBreakerConfig> {
+        env

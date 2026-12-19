@@ -78,6 +78,71 @@
 use crate::{DataKey, PredifiError, MAX_TOLERANCE};
 use soroban_sdk::{contracttype, Address, Env, Symbol, Vec as SorobanVec};
 
+/// Per-feed circuit-breaker state.
+///
+/// Mirrors [`crate::price_feed::FeedBreakerState`] so the simplified adapter
+/// enforces identical stale / discontinuous / paused / recovered semantics.
+///
+/// # State Machine
+///
+/// ```text
+/// Healthy ──(stale / discontinuous)──▶ Stale
+/// Stale   ──(fresh, consistent)──────▶ Recovered
+/// Stale   ──(breaker tripped)────────▶ Paused
+/// Paused  ──(admin resume + fresh)───▶ Recovered
+/// Recovered ──(fresh, consistent)────▶ Healthy
+/// ```
+///
+/// Only `Healthy` and `Recovered` feeds may gate a market to resolution.
+/// `Stale` and `Paused` feeds block automated resolution and force the manual
+/// `resolve_pool` fallback path.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedBreakerState {
+    /// Feed is fresh and consistent; markets may resolve from it.
+    Healthy,
+    /// Feed is stale or discontinuous; markets are gated off.
+    Stale,
+    /// Breaker tripped (e.g. excessive deviation); requires admin resume.
+    Paused,
+    /// Feed has returned to freshness after a fault; markets may resolve.
+    Recovered,
+}
+
+/// Maximum number of consecutive faults before a feed is `Paused`.
+pub const MAX_BREAKER_FAULTS: u32 = 3;
+
+/// Per-feed circuit-breaker record stored under `DataKey::FeedBreaker(feed_pair)`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedBreaker {
+    /// Current breaker state for the feed.
+    pub state: FeedBreakerState,
+    /// Number of consecutive faults observed while not healthy.
+    pub consecutive_faults: u32,
+    /// Ledger timestamp of the last state transition.
+    pub last_transition: u64,
+}
+
+impl FeedBreaker {
+    /// Create a fresh, healthy breaker record.
+    pub fn healthy(now: u64) -> Self {
+        Self {
+            state: FeedBreakerState::Healthy,
+            consecutive_faults: 0,
+            last_transition: now,
+        }
+    }
+
+    /// Returns `true` when the feed is allowed to gate market resolution.
+    pub fn is_resolvable(&self) -> bool {
+        matches!(
+            self.state,
+            FeedBreakerState::Healthy | FeedBreakerState::Recovered
+        )
+    }
+}
+
 /// Price feed data for external oracle integration (simplified tuple-backed form).
 ///
 /// Mirrors [`crate::price_feed::PriceFeed`] but is the concrete type used by
@@ -288,6 +353,137 @@ impl PriceFeedAdapter {
             .get(&DataKey::PriceFeed(feed_pair.clone()))
     }
 
+    /// Get the circuit-breaker record for a feed pair.
+    ///
+    /// Returns `None` if no breaker has been recorded yet (treated as
+    /// `Healthy` by the gating helpers).
+    pub fn get_feed_breaker(env: &Env, feed_pair: &Symbol) -> Option<FeedBreaker> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FeedBreaker(feed_pair.clone()))
+    }
+
+    /// Persist a circuit-breaker record for a feed pair.
+    pub fn set_feed_breaker(env: &Env, feed_pair: &Symbol, breaker: &FeedBreaker) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::FeedBreaker(feed_pair.clone()), breaker);
+    }
+
+    /// Record a successful, fresh observation for `feed_pair`.
+    ///
+    /// Transitions:
+    /// - `Healthy` → `Healthy` (fault counter reset)
+    /// - `Stale` / `Paused` → `Recovered` (fault counter reset)
+    /// - `Recovered` → `Healthy` (fault counter reset)
+    pub fn record_feed_healthy(env: &Env, feed_pair: &Symbol) -> FeedBreaker {
+        let now = env.ledger().timestamp();
+        let prev = Self::get_feed_breaker(env, feed_pair).unwrap_or_else(|| FeedBreaker::healthy(now));
+
+        let next_state = match prev.state {
+            FeedBreakerState::Healthy => FeedBreakerState::Healthy,
+            FeedBreakerState::Recovered => FeedBreakerState::Healthy,
+            FeedBreakerState::Stale | FeedBreakerState::Paused => FeedBreakerState::Recovered,
+        };
+
+        let breaker = FeedBreaker {
+            state: next_state,
+            consecutive_faults: 0,
+            last_transition: now,
+        };
+        Self::set_feed_breaker(env, feed_pair, &breaker);
+        breaker
+    }
+
+    /// Record a fault (stale or discontinuous data) for `feed_pair`.
+    ///
+    /// Transitions:
+    /// - `Healthy` / `Recovered` → `Stale`
+    /// - `Stale` → `Stale`, incrementing the fault counter; once
+    ///   `MAX_BREAKER_FAULTS` is reached the feed becomes `Paused`
+    /// - `Paused` → `Paused` (bounded; no further escalation)
+    pub fn record_feed_fault(env: &Env, feed_pair: &Symbol) -> FeedBreaker {
+        let now = env.ledger().timestamp();
+        let prev = Self::get_feed_breaker(env, feed_pair).unwrap_or_else(|| FeedBreaker::healthy(now));
+
+        let (next_state, faults) = match prev.state {
+            FeedBreakerState::Healthy | FeedBreakerState::Recovered => {
+                (FeedBreakerState::Stale, 1)
+            }
+            FeedBreakerState::Stale => {
+                let faults = prev.consecutive_faults.saturating_add(1);
+                if faults >= MAX_BREAKER_FAULTS {
+                    (FeedBreakerState::Paused, faults)
+                } else {
+                    (FeedBreakerState::Stale, faults)
+                }
+            }
+            FeedBreakerState::Paused => (FeedBreakerState::Paused, prev.consecutive_faults),
+        };
+
+        let breaker = FeedBreaker {
+            state: next_state,
+            consecutive_faults: faults,
+            last_transition: now,
+        };
+        Self::set_feed_breaker(env, feed_pair, &breaker);
+        breaker
+    }
+
+    /// Explicitly pause a feed (admin action). Bounded: `Paused` is terminal
+    /// until [`resume_feed`](Self::resume_feed) is called.
+    pub fn pause_feed(env: &Env, feed_pair: &Symbol) -> FeedBreaker {
+        let now = env.ledger().timestamp();
+        let prev = Self::get_feed_breaker(env, feed_pair).unwrap_or_else(|| FeedBreaker::healthy(now));
+        let breaker = FeedBreaker {
+            state: FeedBreakerState::Paused,
+            consecutive_faults: prev.consecutive_faults,
+            last_transition: now,
+        };
+        Self::set_feed_breaker(env, feed_pair, &breaker);
+        breaker
+    }
+
+    /// Resume a paused feed. Moves to `Recovered` so the next fresh
+    /// observation promotes it back to `Healthy`.
+    pub fn resume_feed(env: &Env, feed_pair: &Symbol) -> FeedBreaker {
+        let now = env.ledger().timestamp();
+        let breaker = FeedBreaker {
+            state: FeedBreakerState::Recovered,
+            consecutive_faults: 0,
+            last_transition: now,
+        };
+        Self::set_feed_breaker(env, feed_pair, &breaker);
+        breaker
+    }
+
+    /// Returns `true` when `feed_pair` is allowed to gate market resolution.
+    ///
+    /// A feed with no recorded breaker is treated as `Healthy` (preserves
+    /// existing behavior for feeds that never faulted).
+    pub fn is_feed_resolvable(env: &Env, feed_pair: &Symbol) -> bool {
+        Self::get_feed_breaker(env, feed_pair)
+            .map(|b| b.is_resolvable())
+            .unwrap_or(true)
+    }
+
+    /// Refresh the breaker state for `feed_pair` from the stored feed data.
+    ///
+    /// Applies the staleness gate and updates the breaker accordingly:
+    /// fresh → [`record_feed_healthy`](Self::record_feed_healthy),
+    /// stale/missing → [`record_feed_fault`](Self::record_feed_fault).
+    pub fn refresh_feed_breaker(env: &Env, feed_pair: &Symbol, max_age: u64) -> FeedBreaker {
+        let valid = Self::get_price_feed(env, feed_pair)
+            .map(|feed| Self::is_price_valid(env, &feed, max_age))
+            .unwrap_or(false);
+
+        if valid {
+            Self::record_feed_healthy(env, feed_pair)
+        } else {
+            Self::record_feed_fault(env, feed_pair)
+        }
+    }
+
     /// Check if price data is valid and fresh.
     ///
     /// Performs the same three staleness gates as the full module:
@@ -376,6 +572,11 @@ impl PriceFeedAdapter {
             return Err(PredifiError::PriceDataInvalid);
         }
 
+        // Circuit-breaker gate: stale / paused feeds must not gate markets.
+        if !Self::is_feed_resolvable(env, feed_pair) {
+            return Err(PredifiError::PriceDataInvalid);
+        }
+
         let tolerance_amount = (target_price * *tolerance_bps as i128) / MAX_TOLERANCE as i128;
 
         let result = match operator_type {
@@ -409,6 +610,28 @@ impl PriceFeedAdapter {
     ) -> Result<u32, PredifiError> {
         let condition =
             Self::get_price_condition(env, pool_id).ok_or(PredifiError::PriceConditionNotSet)?;
+
+        let condition_met = Self::evaluate_price_condition(env, &condition, max_age)?;
+
+        Ok(if condition_met { 1 } else { 0 })
+    }
+
+    /// Resolve a pool from price data while refreshing the feed breaker.
+    ///
+    /// Same as [`resolve_pool_from_price`](Self::resolve_pool_from_price) but
+    /// first refreshes the per-feed breaker from the current feed data, so
+    /// stale or discontinuous feeds transition to `Stale`/`Paused` and gate
+    /// the market off deterministically.
+    pub fn resolve_pool_from_price_checked(
+        env: &Env,
+        pool_id: u64,
+        max_age: u64,
+    ) -> Result<u32, PredifiError> {
+        let condition =
+            Self::get_price_condition(env, pool_id).ok_or(PredifiError::PriceConditionNotSet)?;
+
+        let feed_pair = condition.0.clone();
+        Self::refresh_feed_breaker(env, &feed_pair, max_age);
 
         let condition_met = Self::evaluate_price_condition(env, &condition, max_age)?;
 
@@ -483,5 +706,111 @@ impl PriceFeedAdapter {
             .set(&DataKey::PriceFeedList, &remaining);
 
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::{Address, Env, Symbol};
+
+    fn setup() -> (Env, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        (env, admin)
+    }
+
+    fn pair(env: &Env) -> Symbol {
+        Symbol::new(env, "ETH/USD")
+    }
+
+    #[test]
+    fn breaker_defaults_to_healthy_and_resolvable() {
+        let (env, _) = setup();
+        let p = pair(&env);
+        assert!(PriceFeedAdapter::get_feed_breaker(&env, &p).is_none());
+        assert!(PriceFeedAdapter::is_feed_resolvable(&env, &p));
+    }
+
+    #[test]
+    fn breaker_transitions_healthy_stale_paused_recovered() {
+        let (env, _) = setup();
+        let p = pair(&env);
+
+        let b = PriceFeedAdapter::record_feed_healthy(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Healthy);
+
+        let b = PriceFeedAdapter::record_feed_fault(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Stale);
+        assert_eq!(b.consecutive_faults, 1);
+        assert!(!PriceFeedAdapter::is_feed_resolvable(&env, &p));
+
+        let b = PriceFeedAdapter::record_feed_fault(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Stale);
+        assert_eq!(b.consecutive_faults, 2);
+
+        let b = PriceFeedAdapter::record_feed_fault(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Paused);
+        assert_eq!(b.consecutive_faults, MAX_BREAKER_FAULTS);
+
+        // Bounded: further faults stay Paused.
+        let b = PriceFeedAdapter::record_feed_fault(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Paused);
+
+        let b = PriceFeedAdapter::resume_feed(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Recovered);
+        assert!(PriceFeedAdapter::is_feed_resolvable(&env, &p));
+
+        let b = PriceFeedAdapter::record_feed_healthy(&env, &p);
+        assert_eq!(b.state, FeedBreakerState::Healthy);
+    }
+
+    #[test]
+    fn stale_feed_gates_market_resolution() {
+        let (env, admin) = setup();
+        let p = pair(&env);
+        PriceFeedAdapter::init_oracle(&env, &admin, admin.clone(), 60, 100).unwrap();
+
+        env.ledger().set_timestamp(1_000);
+        PriceFeedAdapter::update_price_feed(&env, &admin, p.clone(), 100_000, 10, 1_000, 2_000)
+            .unwrap();
+        PriceFeedAdapter::set_price_condition(&env, 1, p.clone(), 100_000, 0, 100).unwrap();
+
+        // Fresh feed resolves.
+        assert_eq!(
+            PriceFeedAdapter::resolve_pool_from_price_checked(&env, 1, 60).unwrap(),
+            1
+        );
+
+        // Advance past max_age: feed becomes stale and gates resolution.
+        env.ledger().set_timestamp(1_100);
+        assert!(PriceFeedAdapter::resolve_pool_from_price_checked(&env, 1, 60).is_err());
+        assert_eq!(
+            PriceFeedAdapter::get_feed_breaker(&env, &p).unwrap().state,
+            FeedBreakerState::Stale
+        );
+    }
+
+    #[test]
+    fn paused_feed_blocks_resolution_until_resumed() {
+        let (env, admin) = setup();
+        let p = pair(&env);
+        PriceFeedAdapter::init_oracle(&env, &admin, admin.clone(), 60, 100).unwrap();
+
+        env.ledger().set_timestamp(1_000);
+        PriceFeedAdapter::update_price_feed(&env, &admin, p.clone(), 100_000, 10, 1_000, 2_000)
+            .unwrap();
+        PriceFeedAdapter::set_price_condition(&env, 1, p.clone(), 100_000, 0, 100).unwrap();
+
+        PriceFeedAdapter::pause_feed(&env, &p);
+        assert!(PriceFeedAdapter::resolve_pool_from_price(&env, 1, 60).is_err());
+
+        PriceFeedAdapter::resume_feed(&env, &p);
+        assert_eq!(
+            PriceFeedAdapter::resolve_pool_from_price(&env, 1, 60).unwrap(),
+            1
+        );
     }
 }

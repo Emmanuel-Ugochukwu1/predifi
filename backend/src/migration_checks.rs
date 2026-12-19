@@ -1211,6 +1211,12 @@ pub fn classify_sql_statement(sql: &str) -> (LockLevel, LockImpact, DataImpact, 
             || clean.eq_ignore_ascii_case("user_outcomes")
             || clean.eq_ignore_ascii_case("notifications")
             || clean.eq_ignore_ascii_case("user_interests")
+            || clean.eq_ignore_ascii_case("market_outcomes")
+            || clean.eq_ignore_ascii_case("outcome_aliases")
+            || clean.eq_ignore_ascii_case("claim_deadlines")
+            || clean.eq_ignore_ascii_case("emergency_cancellations")
+            || clean.eq_ignore_ascii_case("compensation_ledger")
+            || clean.eq_ignore_ascii_case("unclaimed_funds")
         {
             let s = clean.to_lowercase();
             if !tables.contains(&s) {
@@ -1500,6 +1506,81 @@ pub fn get_known_migration_catalog() -> Vec<MigrationClassification> {
             forward_fix: ForwardFixPlan {
                 instructions: "Idempotent column and table additions. Drop and recreate invalid partial indexes.".to_string(),
                 fix_sql: None,
+            },
+        },
+        MigrationClassification {
+            name: "011_market_outcome_identifiers.sql".to_string(),
+            version: 11,
+            lock_level: LockLevel::AccessExclusive,
+            lock_impact: LockImpact::WriteBlocking,
+            data_impact: DataImpact::DataBackfill,
+            target_tables: vec![
+                "market_outcomes".to_string(),
+                "outcome_aliases".to_string(),
+                "pools".to_string(),
+                "predictions".to_string(),
+            ],
+            safe_online: false,
+            requires_maintenance_window: true,
+            notes: "Introduces stable semantic outcome identifiers (outcome_id) decoupled from positional indexes. Adds market_outcomes and outcome_aliases tables, then backfills outcome_id on pools/predictions. Backfill is idempotent (WHERE outcome_id IS NULL) and must be run in chunks on populated tables.".to_string(),
+            rollback: RollbackPlan {
+                strategy: RollbackStrategy::ReversibleSql,
+                down_sql: Some("ALTER TABLE predictions DROP COLUMN IF EXISTS outcome_id; ALTER TABLE pools DROP COLUMN IF EXISTS outcome_id; DROP TABLE IF EXISTS outcome_aliases CASCADE; DROP TABLE IF EXISTS market_outcomes CASCADE; DROP INDEX IF EXISTS idx_predictions_outcome_id, idx_pools_outcome_id;".to_string()),
+                instructions: "Drops outcome_id columns and the market_outcomes/outcome_aliases tables. Safe only after all readers/writers have stopped referencing outcome_id; legacy positional indexes remain intact.".to_string(),
+            },
+            forward_fix: ForwardFixPlan {
+                instructions: "If the backfill times out or is interrupted, re-run only the idempotent backfill statements (they skip rows where outcome_id IS NOT NULL). Do not drop the new tables; they are additive and backward compatible.".to_string(),
+                fix_sql: Some("UPDATE pools SET outcome_id = (SELECT mo.outcome_id FROM market_outcomes mo WHERE mo.pool_id = pools.pool_id AND mo.positional_index = pools.outcome) WHERE outcome_id IS NULL; UPDATE predictions SET outcome_id = (SELECT mo.outcome_id FROM market_outcomes mo WHERE mo.pool_id = predictions.pool_id AND mo.positional_index = predictions.outcome) WHERE outcome_id IS NULL;".to_string()),
+            },
+        },
+        MigrationClassification {
+            name: "012_claim_deadlines_and_unclaimed_funds.sql".to_string(),
+            version: 12,
+            lock_level: LockLevel::AccessExclusive,
+            lock_impact: LockImpact::Instant,
+            data_impact: DataImpact::MetadataOnly,
+            target_tables: vec![
+                "claim_deadlines".to_string(),
+                "unclaimed_funds".to_string(),
+                "pools".to_string(),
+                "predictions".to_string(),
+            ],
+            safe_online: true,
+            requires_maintenance_window: false,
+            notes: "Adds claim deadline configuration columns and the claim_deadlines/unclaimed_funds tables. Additive metadata-only DDL with defaults; no table rewrite. Outage extensions are recorded as append-only rows in claim_deadlines.".to_string(),
+            rollback: RollbackPlan {
+                strategy: RollbackStrategy::ReversibleSql,
+                down_sql: Some("DROP TABLE IF EXISTS unclaimed_funds CASCADE; DROP TABLE IF EXISTS claim_deadlines CASCADE; ALTER TABLE pools DROP COLUMN IF EXISTS claim_deadline_seconds, DROP COLUMN IF EXISTS claim_deadline_extended_at; ALTER TABLE predictions DROP COLUMN IF EXISTS claim_deadline_at;".to_string()),
+                instructions: "Drops claim deadline tables and columns. Any recorded unclaimed-funds disposition rows are lost, so export them first if governance has already acted on them.".to_string(),
+            },
+            forward_fix: ForwardFixPlan {
+                instructions: "All statements are idempotent (IF NOT EXISTS / ADD COLUMN IF NOT EXISTS). Re-run the migration after clearing any dirty record.".to_string(),
+                fix_sql: None,
+            },
+        },
+        MigrationClassification {
+            name: "013_emergency_cancellation_compensation.sql".to_string(),
+            version: 13,
+            lock_level: LockLevel::AccessExclusive,
+            lock_impact: LockImpact::WriteBlocking,
+            data_impact: DataImpact::DataBackfill,
+            target_tables: vec![
+                "emergency_cancellations".to_string(),
+                "compensation_ledger".to_string(),
+                "pools".to_string(),
+                "predictions".to_string(),
+            ],
+            safe_online: false,
+            requires_maintenance_window: true,
+            notes: "Adds emergency_cancellations and compensation_ledger tables plus cancellation state columns on pools. Compensation rows are written atomically with the cancellation and must conserve escrow (refund + fee + referral == escrowed). Backfill is limited to marking already-cancelled pools and is idempotent.".to_string(),
+            rollback: RollbackPlan {
+                strategy: RollbackStrategy::ManualIntervention,
+                down_sql: Some("ALTER TABLE pools DROP COLUMN IF EXISTS cancelled_at, DROP COLUMN IF EXISTS cancellation_reason; DROP TABLE IF EXISTS compensation_ledger CASCADE; DROP TABLE IF EXISTS emergency_cancellations CASCADE;".to_string()),
+                instructions: "Dropping compensation_ledger destroys the audit trail of refunds, fees, and referrals already paid out. Requires manual reconciliation against on-chain transfers before dropping; prefer forward-fix.".to_string(),
+            },
+            forward_fix: ForwardFixPlan {
+                instructions: "If the migration is interrupted, re-run the idempotent DDL. If a cancellation was recorded without compensation rows, replay the compensation insert for that pool inside a single transaction and verify the conservation invariant before committing.".to_string(),
+                fix_sql: Some("INSERT INTO compensation_ledger (pool_id, participant, refund_amount, fee_amount, referral_amount) SELECT p.pool_id, pr.user_address, pr.amount, 0, 0 FROM pools p JOIN predictions pr ON pr.pool_id = p.pool_id WHERE p.cancelled_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM compensation_ledger cl WHERE cl.pool_id = p.pool_id AND cl.participant = pr.user_address);".to_string()),
             },
         },
     ]
@@ -1840,14 +1921,80 @@ mod tests {
     }
 
     #[test]
-    fn known_catalog_covers_all_twelve_migrations() {
+    fn known_catalog_covers_all_fifteen_migrations() {
         let catalog = get_known_migration_catalog();
-        assert_eq!(catalog.len(), 12);
+        assert_eq!(catalog.len(), 15);
         for m in &catalog {
             assert!(!m.name.is_empty());
             assert!(!m.rollback.instructions.is_empty());
             assert!(!m.forward_fix.instructions.is_empty());
         }
+    }
+
+    #[test]
+    fn known_catalog_011_outcome_identifiers_is_backfill() {
+        let catalog = get_known_migration_catalog();
+        let m = catalog
+            .iter()
+            .find(|c| c.name == "011_market_outcome_identifiers.sql")
+            .expect("found 011");
+        assert_eq!(m.data_impact, DataImpact::DataBackfill);
+        assert!(!m.safe_online);
+        assert!(m.requires_maintenance_window);
+        assert!(m.target_tables.contains(&"market_outcomes".to_string()));
+        assert!(m.target_tables.contains(&"outcome_aliases".to_string()));
+        // Backfill must be idempotent so an interrupted run can be safely resumed.
+        let fix = m.forward_fix.fix_sql.as_deref().expect("backfill fix sql");
+        assert!(fix.contains("WHERE outcome_id IS NULL"));
+    }
+
+    #[test]
+    fn known_catalog_012_claim_deadlines_is_metadata_only() {
+        let catalog = get_known_migration_catalog();
+        let m = catalog
+            .iter()
+            .find(|c| c.name == "012_claim_deadlines_and_unclaimed_funds.sql")
+            .expect("found 012");
+        assert_eq!(m.data_impact, DataImpact::MetadataOnly);
+        assert_eq!(m.lock_impact, LockImpact::Instant);
+        assert!(m.safe_online);
+        assert!(m.target_tables.contains(&"claim_deadlines".to_string()));
+        assert!(m.target_tables.contains(&"unclaimed_funds".to_string()));
+    }
+
+    #[test]
+    fn known_catalog_013_compensation_requires_manual_rollback() {
+        let catalog = get_known_migration_catalog();
+        let m = catalog
+            .iter()
+            .find(|c| c.name == "013_emergency_cancellation_compensation.sql")
+            .expect("found 013");
+        assert_eq!(m.data_impact, DataImpact::DataBackfill);
+        assert_eq!(m.rollback.strategy, RollbackStrategy::ManualIntervention);
+        assert!(m.target_tables.contains(&"emergency_cancellations".to_string()));
+        assert!(m.target_tables.contains(&"compensation_ledger".to_string()));
+        // Forward-fix compensation replay must be idempotent (NOT EXISTS guard).
+        let fix = m.forward_fix.fix_sql.as_deref().expect("compensation fix sql");
+        assert!(fix.contains("NOT EXISTS"));
+    }
+
+    #[test]
+    fn classify_sql_backfill_outcome_id_targets_new_tables() {
+        let sql = "UPDATE predictions SET outcome_id = (SELECT mo.outcome_id FROM market_outcomes mo WHERE mo.pool_id = predictions.pool_id) WHERE outcome_id IS NULL;";
+        let (_, _, _, tables) = classify_sql_statement(sql);
+        assert!(tables.contains(&"predictions".to_string()));
+        assert!(tables.contains(&"market_outcomes".to_string()));
+    }
+
+    #[test]
+    fn classify_sql_compensation_insert_targets_ledger() {
+        let sql = "INSERT INTO compensation_ledger (pool_id, participant, refund_amount) SELECT pool_id, user_address, amount FROM predictions;";
+        let (lock, impact, data, tables) = classify_sql_statement(sql);
+        assert_eq!(lock, LockLevel::RowExclusive);
+        assert_eq!(impact, LockImpact::WriteBlocking);
+        assert_eq!(data, DataImpact::DataBackfill);
+        assert!(tables.contains(&"compensation_ledger".to_string()));
+        assert!(tables.contains(&"predictions".to_string()));
     }
 
     #[test]

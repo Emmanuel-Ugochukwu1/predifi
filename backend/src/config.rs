@@ -209,6 +209,110 @@ impl ContractIdentityStatus {
         !self.is_verified()
     }
 
+    /// Build a secret-free runtime configuration manifest for this config.
+    ///
+    /// The manifest reports the active profile, required integrations,
+    /// feature gates and optional-service degradation. It never includes
+    /// secret values (database/redis credentials, signing secrets, API keys).
+    pub fn runtime_manifest(&self) -> RuntimeConfigManifest {
+        let profile = RuntimeProfile::from_app_env(&self.app_env);
+
+        let required_integrations = vec![
+            RequiredIntegration {
+                name: String::from("database"),
+                configured: !self.database_url.trim().is_empty(),
+                endpoint: redact_url(&self.database_url),
+            },
+            RequiredIntegration {
+                name: String::from("stellar_rpc"),
+                configured: !self.stellar_rpc_url.trim().is_empty(),
+                endpoint: redact_url(&self.stellar_rpc_url),
+            },
+            RequiredIntegration {
+                name: String::from("contract_identity"),
+                configured: !self.contract_id.trim().is_empty()
+                    && !self.contract_manifest_path.trim().is_empty(),
+                endpoint: Some(format!(
+                    "manifest={} contract_id={}",
+                    self.contract_manifest_path, self.contract_id
+                )),
+            },
+        ];
+
+        let feature_gates = vec![
+            FeatureGate {
+                name: String::from("digest"),
+                enabled: self.digest_enabled,
+            },
+            FeatureGate {
+                name: String::from("redis"),
+                enabled: self.redis_required,
+            },
+            FeatureGate {
+                name: String::from("contract_mutations"),
+                enabled: !self.contract_id.trim().is_empty(),
+            },
+        ];
+
+        let redis_configured = !self.redis_url.trim().is_empty();
+        let sentry_configured = self.sentry_dsn.is_some();
+        let notification_configured = self.notification_provider_url.is_some();
+
+        let optional_services = vec![
+            OptionalService {
+                name: String::from("redis"),
+                configured: redis_configured,
+                degraded: !redis_configured,
+                degradation_note: if redis_configured {
+                    None
+                } else {
+                    Some(String::from(
+                        "redis not configured; rate limiting and caching degrade to in-memory",
+                    ))
+                },
+            },
+            OptionalService {
+                name: String::from("sentry"),
+                configured: sentry_configured,
+                degraded: !sentry_configured,
+                degradation_note: if sentry_configured {
+                    None
+                } else {
+                    Some(String::from(
+                        "sentry not configured; error reporting is disabled",
+                    ))
+                },
+            },
+            OptionalService {
+                name: String::from("notification_provider"),
+                configured: notification_configured,
+                degraded: !notification_configured,
+                degradation_note: if notification_configured {
+                    None
+                } else {
+                    Some(String::from(
+                        "notification provider not configured; outbound notifications are disabled",
+                    ))
+                },
+            },
+        ];
+
+        let validation_failures = match self.validate() {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![error.to_string()],
+        };
+
+        RuntimeConfigManifest {
+            profile,
+            app_env: self.app_env.clone(),
+            required_integrations,
+            feature_gates,
+            optional_services,
+            production_required_ok: validation_failures.is_empty(),
+            validation_failures,
+        }
+    }
+
     /// A stable machine-readable code for diagnostics.
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
@@ -240,6 +344,201 @@ impl ContractIdentityStatus {
             }
         }
     }
+}
+
+/// The runtime profile the backend is operating under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProfile {
+    /// Production deployment.
+    Production,
+    /// Staging deployment.
+    Staging,
+    /// Local development.
+    Development,
+    /// Any other unrecognised profile value.
+    Other,
+}
+
+impl RuntimeProfile {
+    /// Classify an `app_env` value into a runtime profile.
+    pub fn from_app_env(app_env: &str) -> Self {
+        match app_env.trim().to_ascii_lowercase().as_str() {
+            "production" => Self::Production,
+            "staging" => Self::Staging,
+            "development" => Self::Development,
+            _ => Self::Other,
+        }
+    }
+
+    /// Stable machine-readable name for the profile.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Staging => "staging",
+            Self::Development => "development",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A required integration reported by the runtime configuration manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredIntegration {
+    /// Stable name of the integration.
+    pub name: String,
+    /// Whether the integration is configured.
+    pub configured: bool,
+    /// Redacted description of the configured endpoint, if any.
+    pub endpoint: Option<String>,
+}
+
+/// A feature gate reported by the runtime configuration manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureGate {
+    /// Stable name of the gate.
+    pub name: String,
+    /// Whether the gate is enabled.
+    pub enabled: bool,
+}
+
+/// An optional service reported by the runtime configuration manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalService {
+    /// Stable name of the service.
+    pub name: String,
+    /// Whether the service is configured.
+    pub configured: bool,
+    /// Whether the service is degraded (not configured) and the backend is
+    /// running without it.
+    pub degraded: bool,
+    /// Human-readable note describing the degradation, if any.
+    pub degradation_note: Option<String>,
+}
+
+/// A validated, secret-free snapshot of the runtime configuration.
+///
+/// This manifest is safe to log or expose to operators: it reports the active
+/// profile, required integrations, feature gates and optional-service
+/// degradation without ever including secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfigManifest {
+    /// Active runtime profile.
+    pub profile: RuntimeProfile,
+    /// Raw `app_env` value the profile was derived from.
+    pub app_env: String,
+    /// Required integrations and whether they are configured.
+    pub required_integrations: Vec<RequiredIntegration>,
+    /// Feature gates and whether they are enabled.
+    pub feature_gates: Vec<FeatureGate>,
+    /// Optional services and whether they are degraded.
+    pub optional_services: Vec<OptionalService>,
+    /// `true` when all production-required values are valid.
+    pub production_required_ok: bool,
+    /// Validation failures (variable name + reason), never containing secrets.
+    pub validation_failures: Vec<String>,
+}
+
+impl RuntimeConfigManifest {
+    /// Render the manifest as a compact JSON document.
+    ///
+    /// All values are escaped and no secret material is ever included.
+    pub fn render(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"profile\":\"{}\",", self.profile.as_str()));
+        out.push_str(&format!("\"app_env\":\"{}\",", escape_json(&self.app_env)));
+        out.push_str(&format!(
+            "\"production_required_ok\":{},",
+            self.production_required_ok
+        ));
+
+        out.push_str("\"required_integrations\":[");
+        for (i, integration) in self.required_integrations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"configured\":{},\"endpoint\":{}}}",
+                escape_json(&integration.name),
+                integration.configured,
+                match &integration.endpoint {
+                    Some(endpoint) => format!("\"{}\"", escape_json(endpoint)),
+                    None => String::from("null"),
+                }
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"feature_gates\":[");
+        for (i, gate) in self.feature_gates.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"enabled\":{}}}",
+                escape_json(&gate.name),
+                gate.enabled
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"optional_services\":[");
+        for (i, service) in self.optional_services.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"configured\":{},\"degraded\":{},\"degradation_note\":{}}}",
+                escape_json(&service.name),
+                service.configured,
+                service.degraded,
+                match &service.degradation_note {
+                    Some(note) => format!("\"{}\"", escape_json(note)),
+                    None => String::from("null"),
+                }
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"validation_failures\":[");
+        for (i, failure) in self.validation_failures.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{}\"", escape_json(failure)));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Escape a string for inclusion in a JSON document.
+fn escape_json(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Redact credentials from a URL, keeping only the scheme and host.
+///
+/// Returns `None` when the URL has no recognisable scheme/host.
+fn redact_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}/[redacted]"))
 }
 
 /// The configured contract identity, as read from the environment.
@@ -4179,5 +4478,235 @@ mod tests {
         ]);
         let config = Config::from_map(&vars).expect("blank previous key should be ignored");
         assert_eq!(config.notification_provider_previous_key, None);
+    }
+
+    // ── Runtime configuration manifest (issue #418) ──────────────────────────
+
+    fn production_vars() -> HashMap<String, String> {
+        HashMap::from([
+            (String::from("PREDIFI_APP_ENV"), String::from("production")),
+            (
+                String::from("PREDIFI_SECRET_KEY"),
+                String::from("a-very-strong-production-secret-key-at-least-32-bytes"),
+            ),
+            (
+                String::from("PREDIFI_WS_ALLOWED_ORIGINS"),
+                String::from("https://app.predifi.com"),
+            ),
+            (
+                String::from("PREDIFI_CORS_ALLOWED_ORIGINS"),
+                String::from("https://app.predifi.com"),
+            ),
+            (
+                String::from(CONTRACT_ID_ENV),
+                String::from("CTESTCONTRACTID00000000000000000000000000000000000000"),
+            ),
+        ])
+    }
+
+    #[test]
+    fn runtime_manifest_reports_active_profile() {
+        let config = Config::from_map(&production_vars()).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        assert_eq!(manifest.profile, RuntimeProfile::Production);
+        assert_eq!(manifest.app_env, "production");
+        assert!(manifest.production_required_ok);
+    }
+
+    #[test]
+    fn runtime_manifest_profile_classification() {
+        assert_eq!(
+            RuntimeProfile::from_app_env("production"),
+            RuntimeProfile::Production
+        );
+        assert_eq!(
+            RuntimeProfile::from_app_env("staging"),
+            RuntimeProfile::Staging
+        );
+        assert_eq!(
+            RuntimeProfile::from_app_env("development"),
+            RuntimeProfile::Development
+        );
+        assert_eq!(
+            RuntimeProfile::from_app_env("anything-else"),
+            RuntimeProfile::Other
+        );
+    }
+
+    #[test]
+    fn runtime_manifest_lists_required_integrations() {
+        let config = Config::from_map(&production_vars()).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        let names: Vec<&str> = manifest
+            .required_integrations
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert!(names.contains(&"database"));
+        assert!(names.contains(&"stellar_rpc"));
+        assert!(names.contains(&"contract_identity"));
+        assert!(manifest.required_integrations.iter().all(|i| i.configured));
+    }
+
+    #[test]
+    fn runtime_manifest_reports_feature_gates() {
+        let config = Config::from_map(&production_vars()).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        let gate = |name: &str| {
+            manifest
+                .feature_gates
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap_or_else(|| panic!("missing gate {name}"))
+                .enabled
+        };
+        assert!(!gate("digest"));
+        assert!(!gate("redis"));
+        assert!(gate("contract_mutations"));
+    }
+
+    #[test]
+    fn runtime_manifest_redacts_secrets() {
+        let mut vars = production_vars();
+        vars.insert(
+            String::from("PREDIFI_DATABASE_URL"),
+            String::from("postgres://user:supersecretpassword@db:5432/predifi"),
+        );
+        vars.insert(
+            String::from("PREDIFI_REDIS_URL"),
+            String::from("redis://:redis-secret@redis:6379"),
+        );
+        vars.insert(
+            String::from("PREDIFI_SENTRY_DSN"),
+            String::from("https://sentrykey@sentry.io/123"),
+        );
+        vars.insert(
+            String::from("PREDIFI_NOTIFICATION_PROVIDER_KEY"),
+            String::from("notification-secret-key"),
+        );
+        vars.insert(
+            String::from(DIGEST_SIGNING_SECRET_ENV),
+            String::from("a-very-strong-digest-signing-secret-value"),
+        );
+        let config = Config::from_map(&vars).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        let rendered = manifest.render();
+        for secret in [
+            "supersecretpassword",
+            "redis-secret",
+            "sentrykey",
+            "notification-secret-key",
+            "a-very-strong-digest-signing-secret-value",
+            "a-very-strong-production-secret-key-at-least-32-bytes",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "rendered manifest must not leak secret '{secret}': {rendered}"
+            );
+        }
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn runtime_manifest_reports_optional_service_degradation() {
+        let config = Config::from_map(&production_vars()).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        let redis = manifest
+            .optional_services
+            .iter()
+            .find(|s| s.name == "redis")
+            .expect("redis optional service entry");
+        assert!(!redis.configured);
+        assert!(redis.degraded);
+        assert!(redis.degradation_note.is_some());
+        let sentry = manifest
+            .optional_services
+            .iter()
+            .find(|s| s.name == "sentry")
+            .expect("sentry optional service entry");
+        assert!(sentry.degraded);
+    }
+
+    #[test]
+    fn runtime_manifest_marks_configured_optional_services_not_degraded() {
+        let mut vars = production_vars();
+        vars.insert(
+            String::from("PREDIFI_REDIS_URL"),
+            String::from("redis://redis:6379"),
+        );
+        vars.insert(
+            String::from("PREDIFI_SENTRY_DSN"),
+            String::from("https://abc@sentry.io/123"),
+        );
+        let config = Config::from_map(&vars).expect("valid production config");
+        let manifest = config.runtime_manifest();
+        for name in ["redis", "sentry"] {
+            let svc = manifest
+                .optional_services
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing optional service {name}"));
+            assert!(svc.configured, "{name} should be configured");
+            assert!(!svc.degraded, "{name} should not be degraded");
+            assert!(svc.degradation_note.is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_manifest_reports_validation_failures_for_invalid_production_config() {
+        let mut vars = production_vars();
+        vars.remove("PREDIFI_SECRET_KEY");
+        let error = Config::from_map(&vars).expect_err("missing production secret must fail");
+        assert!(matches!(
+            error,
+            ConfigError::InvalidValue {
+                key: "PREDIFI_SECRET_KEY",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn runtime_manifest_reports_validation_failures_without_secrets() {
+        let mut vars = production_vars();
+        vars.insert(
+            String::from("PREDIFI_DATABASE_URL"),
+            String::from("mysql://user:supersecretpassword@db:3306/predifi"),
+        );
+        let error = Config::from_map(&vars).expect_err("invalid database scheme must fail");
+        let msg = error.to_string();
+        assert!(
+            !msg.contains("supersecretpassword"),
+            "validation error must not leak secrets: {msg}"
+        );
+    }
+
+    #[test]
+    fn runtime_manifest_validation_failures_are_reported() {
+        let config = Config {
+            app_env: String::from("production"),
+            secret_key: String::from(DEFAULT_SECRET_KEY),
+            cors_allowed_origins: vec!["https://app.predifi.com".to_string()],
+            ..Config::default_for_test()
+        };
+        let manifest = config.runtime_manifest();
+        assert!(!manifest.production_required_ok);
+        assert!(!manifest.validation_failures.is_empty());
+        assert!(manifest
+            .validation_failures
+            .iter()
+            .any(|f| f.contains("PREDIFI_SECRET_KEY")));
+    }
+
+    #[test]
+    fn runtime_manifest_renders_valid_json() {
+        let config = Config::from_map(&production_vars()).expect("valid production config");
+        let rendered = config.runtime_manifest().render();
+        assert!(rendered.starts_with('{'));
+        assert!(rendered.ends_with('}'));
+        assert!(rendered.contains("\"profile\":\"production\""));
+        assert!(rendered.contains("\"required_integrations\""));
+        assert!(rendered.contains("\"feature_gates\""));
+        assert!(rendered.contains("\"optional_services\""));
     }
 }

@@ -69,6 +69,63 @@ const MAX_VALUE_BYTES: usize = 512 * 1024;
 /// service (readiness).
 pub const DEFAULT_REDIS_PROBE_TIMEOUT_MS: u64 = 100;
 
+/// Default upper bound applied to a single cache operation when the caller has
+/// no request deadline to propagate (issue #419).
+///
+/// Cache operations are optional, so this bound exists purely to stop a hung
+/// Redis from pinning a request task indefinitely.
+pub const DEFAULT_CACHE_OP_TIMEOUT_MS: u64 = 250;
+
+/// Stable, retryable error returned when a *required* Redis operation cannot
+/// complete inside the remaining request budget (issue #419).
+///
+/// Callers that treat Redis as optional (the default fail-open behaviour) never
+/// see this error: they observe a cache miss instead. Callers that require the
+/// operation (e.g. distributed rate limiting in fail-closed mode) map this to a
+/// `503 Service Unavailable` with `Retry-After` derived from
+/// [`RedisDeadlineError::retry_after_secs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedisDeadlineError {
+    /// Operation that exceeded its budget (e.g. `"get"`, `"set"`, `"rate_limit"`).
+    pub operation: &'static str,
+    /// Budget that was available when the operation started.
+    pub budget: Duration,
+    /// Whether the budget was already exhausted before the command was issued.
+    pub already_exhausted: bool,
+}
+
+impl RedisDeadlineError {
+    /// Stable machine-readable error code for API responses.
+    pub fn code(&self) -> &'static str {
+        "redis_deadline_exceeded"
+    }
+
+    /// Suggested `Retry-After` value in whole seconds (always >= 1).
+    pub fn retry_after_secs(&self) -> u64 {
+        self.budget.as_secs().max(1)
+    }
+}
+
+impl std::fmt::Display for RedisDeadlineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.already_exhausted {
+            write!(
+                f,
+                "redis {} skipped: request deadline already exhausted",
+                self.operation
+            )
+        } else {
+            write!(
+                f,
+                "redis {} exceeded request budget of {:?}",
+                self.operation, self.budget
+            )
+        }
+    }
+}
+
+impl std::error::Error for RedisDeadlineError {}
+
 /// Envelope stored in Redis so expiry is enforced even if Redis TTL is stripped.
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope {
@@ -429,47 +486,100 @@ impl RedisCache {
     // - Key doesn't exist
     // - Envelope TLL has elapsed (application-level expiry)
     // - Deserialization fails
+    // - The operation exceeds the default cache-operation budget
+    //   ([`DEFAULT_CACHE_OP_TIMEOUT_MS`])
+    // - The supplied request deadline has already elapsed (the command is not
+    //   issued at all)
+    // - The supplied request deadline elapses while the command is in flight
+    ///   (the in-flight future is dropped, cancelling the work)
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.get_with_deadline(key, None).await.ok().flatten()
+    }
+
+    /// Deadline-aware variant of [`RedisCache::get`].
+    ///
+    /// `deadline` is the absolute instant by which the caller's request must
+    /// finish (issue #419). The effective budget is the smaller of the remaining
+    /// request budget and [`DEFAULT_CACHE_OP_TIMEOUT_MS`].
+    ///
+    /// Returns `Err(RedisDeadlineError)` only when the budget expired; a missing
+    /// key, an unavailable Redis, or a malformed envelope are all `Ok(None)` so
+    /// the fail-open contract is preserved.
+    pub async fn get_with_deadline<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<T>, RedisDeadlineError> {
         let cache_name = cache_name_from_key(key);
         let namespaced = match namespaced_key(key) {
             Some(k) => k,
             None => {
                 self.record_lookup(&cache_name, "error");
-                return None;
+                return Ok(None);
             }
         };
         let manager = match self.manager.as_ref() {
             Some(m) => m,
-            None => return None,
+            None => return Ok(None),
         };
         let mut conn = manager.clone();
 
-        match conn.get::<_, Option<String>>(&namespaced).await {
-            Ok(Some(data)) => match decode_envelope(&data) {
+        let budget = match effective_budget(deadline) {
+            Some(b) => b,
+            None => {
+                self.record_lookup(&cache_name, "error");
+                return Err(RedisDeadlineError {
+                    operation: "get",
+                    budget: Duration::ZERO,
+                    already_exhausted: true,
+                });
+            }
+        };
+
+        let result = tokio::time::timeout(
+            budget,
+            conn.get::<_, Option<String>>(&namespaced),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(Some(data))) => match decode_envelope(&data) {
                 Some(value) => {
                     debug!("Cache hit: {}", key);
                     self.record_lookup(&cache_name, "hit");
-                    Some(value)
+                    Ok(Some(value))
                 }
                 None => {
                     debug!("Cache envelope expired or invalid: {}", key);
                     self.record_lookup(&cache_name, "miss");
-                    None
+                    Ok(None)
                 }
             },
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 debug!("Cache miss: {}", key);
                 self.record_lookup(&cache_name, "miss");
-                None
+                Ok(None)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if is_connection_error(err.kind()) {
                     warn!("Redis connection dropout on GET {}: {}", key, err);
                 } else {
                     error!("Redis GET error for {}: {}", key, err);
                 }
                 self.record_lookup(&cache_name, "error");
-                None
+                Ok(None)
+            }
+            Err(_) => {
+                warn!(
+                    "Redis GET {} exceeded request budget of {:?}; cancelling",
+                    key, budget
+                );
+                self.record_lookup(&cache_name, "error");
+                Err(RedisDeadlineError {
+                    operation: "get",
+                    budget,
+                    already_exhausted: false,
+                })
             }
         }
     }
@@ -479,20 +589,48 @@ impl RedisCache {
     /// Silently fails if Redis is unavailable (fail-open behavior).
     /// Refuses TTL 0 (would never expire) and caps TTL at [`MAX_TTL_SECS`].
     pub async fn set<T: Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
+        let _ = self.set_with_deadline(key, value, ttl_secs, None).await;
+    }
+
+    /// Deadline-aware variant of [`RedisCache::set`].
+    ///
+    /// The write is bounded by the remaining request budget (capped at
+    /// [`DEFAULT_CACHE_OP_TIMEOUT_MS`]). If the budget expires the in-flight
+    /// command is dropped so abandoned work is cancelled, and
+    /// `Err(RedisDeadlineError)` is returned. Invalid TTLs/keys and an
+    /// unavailable Redis remain `Ok(())` (fail-open).
+    pub async fn set_with_deadline<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_secs: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(), RedisDeadlineError> {
         if ttl_secs < MIN_TTL_SECS {
             warn!(
                 "refusing to cache {} with TTL {} (must expire)",
                 key, ttl_secs
             );
-            return;
+            return Ok(());
         }
         let Some(namespaced) = namespaced_key(key) else {
             warn!("refusing to cache invalid key");
-            return;
+            return Ok(());
         };
         let manager = match self.manager.as_ref() {
             Some(m) => m,
-            None => return,
+            None => return Ok(()),
+        };
+
+        let budget = match effective_budget(deadline) {
+            Some(b) => b,
+            None => {
+                return Err(RedisDeadlineError {
+                    operation: "set",
+                    budget: Duration::ZERO,
+                    already_exhausted: true,
+                })
+            }
         };
 
         let mut conn = manager.clone();
@@ -500,17 +638,38 @@ impl RedisCache {
 
         let data = match encode_envelope(value, ttl) {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
 
-        if let Err(err) = conn.set_ex::<_, _, ()>(&namespaced, data, ttl).await {
-            if is_connection_error(err.kind()) {
-                warn!("Redis connection dropout on SET {}: {}", key, err);
-            } else {
-                error!("Redis SET error for {}: {}", key, err);
+        match tokio::time::timeout(
+            budget,
+            conn.set_ex::<_, _, ()>(&namespaced, data, ttl),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                debug!("Cached: {} (TTL: {}s)", key, ttl);
+                Ok(())
             }
-        } else {
-            debug!("Cached: {} (TTL: {}s)", key, ttl);
+            Ok(Err(err)) => {
+                if is_connection_error(err.kind()) {
+                    warn!("Redis connection dropout on SET {}: {}", key, err);
+                } else {
+                    error!("Redis SET error for {}: {}", key, err);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                warn!(
+                    "Redis SET {} exceeded request budget of {:?}; cancelling",
+                    key, budget
+                );
+                Err(RedisDeadlineError {
+                    operation: "set",
+                    budget,
+                    already_exhausted: false,
+                })
+            }
         }
     }
 
@@ -518,24 +677,65 @@ impl RedisCache {
     ///
     /// Used for cache invalidation when data changes
     pub async fn delete(&self, key: &str) {
+        let _ = self.delete_with_deadline(key, None).await;
+    }
+
+    /// Deadline-aware variant of [`RedisCache::delete`].
+    ///
+    /// Bounded by the remaining request budget (capped at
+    /// [`DEFAULT_CACHE_OP_TIMEOUT_MS`]). An expired budget cancels the in-flight
+    /// command and returns `Err(RedisDeadlineError)`; an unavailable Redis or an
+    /// invalid key remain `Ok(())`.
+    pub async fn delete_with_deadline(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+    ) -> Result<(), RedisDeadlineError> {
         let Some(namespaced) = namespaced_key(key) else {
-            return;
+            return Ok(());
         };
         let manager = match self.manager.as_ref() {
             Some(m) => m,
-            None => return,
+            None => return Ok(()),
+        };
+
+        let budget = match effective_budget(deadline) {
+            Some(b) => b,
+            None => {
+                return Err(RedisDeadlineError {
+                    operation: "delete",
+                    budget: Duration::ZERO,
+                    already_exhausted: true,
+                })
+            }
         };
 
         let mut conn = manager.clone();
 
-        if let Err(err) = conn.del::<_, ()>(&namespaced).await {
-            if is_connection_error(err.kind()) {
-                warn!("Redis connection dropout on DEL {}: {}", key, err);
-            } else {
-                error!("Redis DEL error for {}: {}", key, err);
+        match tokio::time::timeout(budget, conn.del::<_, ()>(&namespaced)).await {
+            Ok(Ok(())) => {
+                debug!("Invalidated cache: {}", key);
+                Ok(())
             }
-        } else {
-            debug!("Invalidated cache: {}", key);
+            Ok(Err(err)) => {
+                if is_connection_error(err.kind()) {
+                    warn!("Redis connection dropout on DEL {}: {}", key, err);
+                } else {
+                    error!("Redis DEL error for {}: {}", key, err);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                warn!(
+                    "Redis DEL {} exceeded request budget of {:?}; cancelling",
+                    key, budget
+                );
+                Err(RedisDeadlineError {
+                    operation: "delete",
+                    budget,
+                    already_exhausted: false,
+                })
+            }
         }
     }
 
@@ -667,24 +867,62 @@ impl RedisCache {
         key: &str,
         window_secs: u64,
     ) -> Option<RateLimitDecision> {
+        self.rate_limit_consume_with_deadline(key, window_secs, None)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Deadline-aware variant of [`RedisCache::rate_limit_consume`].
+    ///
+    /// The Lua script invocation is bounded by the remaining request budget
+    /// (capped at [`DEFAULT_CACHE_OP_TIMEOUT_MS`]). When the budget expires the
+    /// in-flight invocation is dropped and `Err(RedisDeadlineError)` is returned
+    /// so fail-closed callers can surface a stable retryable error instead of
+    /// silently allowing the request through.
+    pub async fn rate_limit_consume_with_deadline(
+        &self,
+        key: &str,
+        window_secs: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<RateLimitDecision>, RedisDeadlineError> {
         if self.simulate_available {
-            return None;
+            return Ok(None);
         }
-        let manager = self.manager.as_ref()?;
+        let manager = match self.manager.as_ref() {
+            Some(m) => m,
+            None => return Ok(None),
+        };
         if window_secs == 0 {
-            return None;
+            return Ok(None);
         }
-        let namespaced = namespaced_key(key)?;
+        let namespaced = match namespaced_key(key) {
+            Some(k) => k,
+            None => return Ok(None),
+        };
+        let budget = match effective_budget(deadline) {
+            Some(b) => b,
+            None => {
+                return Err(RedisDeadlineError {
+                    operation: "rate_limit",
+                    budget: Duration::ZERO,
+                    already_exhausted: true,
+                })
+            }
+        };
         let mut conn = manager.clone();
         let window_ms = window_secs.saturating_mul(1000).max(1);
         let started = std::time::Instant::now();
-        let result: Result<(i64, i64), redis::RedisError> = Script::new(RATE_LIMIT_SCRIPT)
-            .key(namespaced)
-            .arg(window_ms as i64)
-            .invoke_async(&mut conn)
-            .await;
+        let result = tokio::time::timeout(
+            budget,
+            Script::new(RATE_LIMIT_SCRIPT)
+                .key(namespaced)
+                .arg(window_ms as i64)
+                .invoke_async::<(i64, i64)>(&mut conn),
+        )
+        .await;
         match result {
-            Ok((count, ttl_ms)) => {
+            Ok(Ok((count, ttl_ms))) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_redis_op(
                         "rate_limit_incr",
@@ -697,12 +935,12 @@ impl RedisCache {
                 } else {
                     (ttl_ms as u64).div_ceil(1000)
                 };
-                Some(RateLimitDecision {
+                Ok(Some(RateLimitDecision {
                     count: count.max(0) as u32,
                     reset_after_secs,
-                })
+                }))
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_redis_op(
                         "rate_limit_incr",
@@ -715,7 +953,47 @@ impl RedisCache {
                 } else {
                     error!("Redis rate-limit INCR error: {}", err);
                 }
+                Ok(None)
+            }
+            Err(_) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_redis_op(
+                        "rate_limit_incr",
+                        "timeout",
+                        started.elapsed().as_secs_f64(),
+                    );
+                }
+                warn!(
+                    "Redis rate-limit INCR exceeded request budget of {:?}; cancelling",
+                    budget
+                );
+                Err(RedisDeadlineError {
+                    operation: "rate_limit",
+                    budget,
+                    already_exhausted: false,
+                })
+            }
+        }
+    }
+}
+
+/// Compute the effective budget for a single Redis operation.
+///
+/// Returns `None` when the caller supplied a deadline that has already elapsed,
+/// signalling that the operation must not be issued at all. Otherwise the
+/// budget is the smaller of the remaining request budget and
+/// [`DEFAULT_CACHE_OP_TIMEOUT_MS`], always at least 1ms so `tokio::time::timeout`
+/// never receives a zero duration.
+fn effective_budget(deadline: Option<Instant>) -> Option<Duration> {
+    let cap = Duration::from_millis(DEFAULT_CACHE_OP_TIMEOUT_MS);
+    match deadline {
+        None => Some(cap),
+        Some(deadline) => {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
                 None
+            } else {
+                Some(remaining.min(cap).max(Duration::from_millis(1)))
             }
         }
     }
@@ -893,5 +1171,105 @@ mod tests {
         assert_eq!(RedisReadinessStatus::Degraded.as_str(), "degraded");
         assert_eq!(RedisReadinessStatus::Unavailable.as_str(), "unavailable");
         assert_eq!(RedisReadinessStatus::NotConfigured.as_str(), "not_configured");
+    }
+
+    #[test]
+    fn effective_budget_caps_at_default_when_no_deadline() {
+        let budget = effective_budget(None).unwrap();
+        assert_eq!(budget, Duration::from_millis(DEFAULT_CACHE_OP_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn effective_budget_uses_remaining_request_budget_when_smaller() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let budget = effective_budget(Some(deadline)).unwrap();
+        assert!(budget <= Duration::from_millis(20));
+        assert!(budget >= Duration::from_millis(1));
+    }
+
+    #[test]
+    fn effective_budget_returns_none_for_expired_deadline() {
+        let deadline = Instant::now() - Duration::from_millis(1);
+        assert!(effective_budget(Some(deadline)).is_none());
+    }
+
+    #[test]
+    fn deadline_error_is_stable_and_retryable() {
+        let err = RedisDeadlineError {
+            operation: "get",
+            budget: Duration::from_millis(150),
+            already_exhausted: false,
+        };
+        assert_eq!(err.code(), "redis_deadline_exceeded");
+        assert_eq!(err.retry_after_secs(), 1);
+        assert!(err.to_string().contains("get"));
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_short_circuits_required_operations() {
+        let cache = RedisCache::disabled();
+        let deadline = Instant::now() - Duration::from_millis(5);
+
+        let get_err = cache
+            .get_with_deadline::<serde_json::Value>("pools:1", Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(get_err.already_exhausted);
+        assert_eq!(get_err.operation, "get");
+
+        let set_err = cache
+            .set_with_deadline("pools:1", &serde_json::json!(1), 60, Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(set_err.already_exhausted);
+        assert_eq!(set_err.operation, "set");
+
+        let del_err = cache
+            .delete_with_deadline("pools:1", Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(del_err.already_exhausted);
+        assert_eq!(del_err.operation, "delete");
+
+        let rl_err = cache
+            .rate_limit_consume_with_deadline("rl:1", 60, Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(rl_err.already_exhausted);
+        assert_eq!(rl_err.operation, "rate_limit");
+    }
+
+    #[tokio::test]
+    async fn optional_operations_stay_fail_open_without_redis() {
+        let cache = RedisCache::disabled();
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        // No connection manager: optional cache calls must not surface errors.
+        assert!(cache
+            .get_with_deadline::<serde_json::Value>("pools:1", Some(deadline))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .set_with_deadline("pools:1", &serde_json::json!(1), 60, Some(deadline))
+            .await
+            .is_ok());
+        assert!(cache.delete_with_deadline("pools:1", Some(deadline)).await.is_ok());
+        assert!(cache
+            .rate_limit_consume_with_deadline("rl:1", 60, Some(deadline))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn simulated_cache_ignores_deadline_for_rate_limit() {
+        let cache = RedisCache::simulate_available();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert!(cache
+            .rate_limit_consume_with_deadline("rl:1", 60, Some(deadline))
+            .await
+            .unwrap()
+            .is_none());
     }
 }

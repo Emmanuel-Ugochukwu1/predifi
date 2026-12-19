@@ -314,6 +314,31 @@ pub async fn drain_workers(workers: Vec<(&'static str, JoinHandle<()>)>, timeout
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+/// Stop workers within one overall `deadline` (#420).
+///
+/// Unlike [`drain_workers`], the budget is shared: a worker that finishes
+/// early leaves more time for the rest, and every handle still running when
+/// the deadline passes is aborted. Returns the names of aborted workers so
+/// callers can release their leases afterwards.
+pub async fn stop_workers_within(
+    workers: Vec<(&'static str, JoinHandle<()>)>,
+    deadline: Duration,
+) -> Vec<&'static str> {
+    let end = tokio::time::Instant::now() + deadline;
+    let mut aborted = Vec::new();
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(end, &mut handle).await {
+            Ok(_) => info!(worker = name, "worker stopped"),
+            Err(_) => {
+                warn!(worker = name, "worker missed shutdown deadline; aborting");
+                handle.abort();
+                aborted.push(name);
+            }
+        }
+    }
+    aborted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +464,21 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "should not have waited for the full 60 s"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_workers_within_shares_one_deadline_and_aborts_stragglers() {
+        let quick = tokio::spawn(async {});
+        let slow = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+        let slow2 = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+        let start = std::time::Instant::now();
+        let aborted = stop_workers_within(
+            vec![("quick", quick), ("slow", slow), ("slow2", slow2)],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(aborted, vec!["slow", "slow2"]);
+        // One shared budget, not 100ms per worker.
+        assert!(start.elapsed() < Duration::from_millis(400));
     }
 }

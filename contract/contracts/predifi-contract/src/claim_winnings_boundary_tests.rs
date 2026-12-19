@@ -1410,3 +1410,254 @@ fn test_pause_is_isolated_per_operation() {
         );
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 7. CLAIM EXPIRY, OUTAGE EXTENSIONS & RESIDUAL-FUND DISPOSITION
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// The claim window is a hard deadline (`resolution_timestamp + claim_window`).
+// Governance may only *lengthen* the window (e.g. after a network outage) via
+// `extend_claim_window`; shortening is rejected.  Once the deadline passes,
+// unclaimed funds become residual and may only be swept to the treasury by an
+// explicit admin/governance decision.  Conservation: claims + sweep must never
+// exceed the escrowed total.
+
+/// Helper: build a resolved pool with a single winning bettor and a short
+/// (1-day) claim window.  Returns `(pool_id, bettor, claim_deadline)`.
+fn setup_short_window_pool<'a>(
+    ctx: &Ctx<'a>,
+    env: &Env,
+    stake: i128,
+) -> (u64, Address, u64) {
+    ctx.client.set_claim_window(&ctx.admin, &86_400u64);
+
+    let bettor = Address::generate(env);
+    ctx.token_admin.mint(&bettor, &stake);
+
+    let end_time = 10_000u64;
+    let pool_id = ctx.client.create_pool(
+        &bettor,
+        &end_time,
+        &ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &two_outcome_config(env),
+    );
+
+    ctx.client
+        .place_prediction(&bettor, &pool_id, &stake, &1, &None, &None);
+
+    resolve_at(ctx, env, pool_id, end_time, 1);
+    (pool_id, bettor, end_time + 86_400)
+}
+
+/// Claiming one second before the deadline must still succeed.
+#[test]
+fn test_claim_one_second_before_deadline_succeeds() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline - 1);
+    let winnings = ctx.client.claim_winnings(&bettor, &pool_id);
+    assert_eq!(winnings, 1_000, "claim must succeed one second before deadline");
+    assert_eq!(ctx.token.balance(&ctx.client.address), 0);
+}
+
+/// Claiming after the deadline must be rejected with `InvalidTimestamp` (#80).
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_claim_after_deadline_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
+    ctx.client.claim_winnings(&bettor, &pool_id);
+}
+
+/// Governance may lengthen the claim window after resolution (outage
+/// extension).  A claim that would have been rejected at the original deadline
+/// must succeed within the extended window.
+#[test]
+fn test_extend_claim_window_allows_late_claim() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    // Simulate an outage: time passes well beyond the original deadline.
+    let outage_time = deadline + 10_000;
+    env.ledger().with_mut(|li| li.timestamp = outage_time);
+
+    // Governance extends the window by 7 days.
+    let extension = 7 * 86_400u64;
+    ctx.client
+        .extend_claim_window(&ctx.admin, &pool_id, &extension);
+
+    // Claim now succeeds inside the extended window.
+    let winnings = ctx.client.claim_winnings(&bettor, &pool_id);
+    assert_eq!(
+        winnings, 1_000,
+        "claim must succeed after a governance outage extension"
+    );
+    assert_eq!(ctx.token.balance(&ctx.client.address), 0);
+}
+
+/// Extensions are lengthen-only: a second extension must not shorten the
+/// deadline established by a previous extension.
+#[test]
+#[should_panic]
+fn test_extend_claim_window_cannot_shorten() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, _deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    // First extension lengthens the window.
+    ctx.client
+        .extend_claim_window(&ctx.admin, &pool_id, &86_400u64);
+
+    // A zero extension must be rejected (no shortening / no-op).
+    ctx.client.extend_claim_window(&ctx.admin, &pool_id, &0u64);
+}
+
+/// Only an admin may extend the claim window; an operator must be rejected.
+#[test]
+#[should_panic]
+fn test_extend_claim_window_requires_admin() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, _deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+    ctx.client
+        .extend_claim_window(&ctx.operator, &pool_id, &86_400u64);
+}
+
+/// Sweeping residual funds before the claim deadline must be rejected — the
+/// claim window must remain open for legitimate claimants.
+#[test]
+#[should_panic]
+fn test_sweep_residual_before_deadline_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline);
+    ctx.client.sweep_residual(&ctx.admin, &pool_id);
+}
+
+/// Only an admin may sweep residual funds; an operator must be rejected.
+#[test]
+#[should_panic]
+fn test_sweep_residual_requires_admin() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
+    ctx.client.sweep_residual(&ctx.operator, &pool_id);
+}
+
+/// After the deadline, unclaimed funds are swept to the treasury and the
+/// contract balance drains to zero.  Conservation: claims + sweep == escrowed.
+#[test]
+fn test_sweep_residual_routes_unclaimed_funds_to_treasury() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
+    let swept = ctx.client.sweep_residual(&ctx.admin, &pool_id);
+
+    assert_eq!(swept, 1_000, "sweep must move all unclaimed funds");
+    assert_eq!(
+        ctx.token.balance(&ctx.treasury),
+        1_000,
+        "residual funds must be routed to the treasury"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.client.address),
+        0,
+        "contract must hold no residual after sweep"
+    );
+}
+
+/// Conservation: a partial claim followed by a sweep must never distribute
+/// more than the escrowed total, and the sweep must only move the remainder.
+#[test]
+fn test_claims_plus_sweep_conserve_escrowed_total() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    ctx.client.set_claim_window(&ctx.admin, &86_400u64);
+
+    let winner = Address::generate(&env);
+    let loser = Address::generate(&env);
+    ctx.token_admin.mint(&winner, &600);
+    ctx.token_admin.mint(&loser, &400);
+
+    let end_time = 10_000u64;
+    let pool_id = ctx.client.create_pool(
+        &winner,
+        &end_time,
+        &ctx.token_address,
+        &2u32,
+        &symbol_short!("Sports"),
+        &two_outcome_config(&env),
+    );
+
+    ctx.client
+        .place_prediction(&winner, &pool_id, &600, &1, &None, &None);
+    ctx.client
+        .place_prediction(&loser, &pool_id, &400, &0, &None, &None);
+
+    let escrowed = 1_000i128;
+    assert_eq!(ctx.token.balance(&ctx.client.address), escrowed);
+
+    resolve_at(&ctx, &env, pool_id, end_time, 1);
+    let deadline = end_time + 86_400;
+
+    // Winner claims the full pot before the deadline.
+    let claimed = ctx.client.claim_winnings(&winner, &pool_id);
+    assert_eq!(claimed, 1_000);
+
+    // Loser never claims; after the deadline the residual (0) is swept.
+    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
+    let swept = ctx.client.sweep_residual(&ctx.admin, &pool_id);
+
+    assert_eq!(
+        claimed + swept,
+        escrowed,
+        "claims + sweep must equal the escrowed total"
+    );
+    assert_eq!(ctx.token.balance(&ctx.client.address), 0);
+}
+
+/// A sweep must not be possible twice: after the residual has been swept the
+/// pool holds nothing, so a second sweep must fail or move zero.
+#[test]
+fn test_sweep_residual_is_not_repeatable() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let (pool_id, _bettor, deadline) = setup_short_window_pool(&ctx, &env, 1_000);
+
+    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
+    let first = ctx.client.sweep_residual(&ctx.admin, &pool_id);
+    assert_eq!(first, 1_000);
+
+    // Second sweep must not move additional funds.
+    let second = ctx.client.try_sweep_residual(&ctx.admin, &pool_id);
+    match second {
+        Ok(Ok(amount)) => assert_eq!(amount, 0, "second sweep must move zero"),
+        _ => {} // Rejection is also acceptable.
+    }
+    assert_eq!(ctx.token.balance(&ctx.treasury), 1_000);
+    assert_eq!(ctx.token.balance(&ctx.client.address), 0);
+}

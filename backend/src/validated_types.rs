@@ -558,6 +558,420 @@ impl<'de> Deserialize<'de> for PoolStatus {
     }
 }
 
+// ── OutcomeId ─────────────────────────────────────────────────────────────────
+
+/// Maximum length (in characters) of a canonical outcome identifier.
+pub const MAX_OUTCOME_ID_LEN: usize = 128;
+
+/// A stable, canonical semantic identifier for a market outcome.
+///
+/// Outcome identity is decoupled from positional indexes: the identifier is a
+/// lowercase, hyphen-separated slug (e.g. `"yes"`, `"team-a-wins"`) that is
+/// normalized at deserialization time. Leading/trailing whitespace is trimmed,
+/// ASCII letters are lowercased, and internal whitespace runs are collapsed to
+/// a single `-`. Empty identifiers, identifiers containing characters outside
+/// `[a-z0-9-]`, identifiers with leading/trailing/consecutive hyphens, and
+/// identifiers longer than [`MAX_OUTCOME_ID_LEN`] are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub struct OutcomeId(String);
+
+impl OutcomeId {
+    /// Normalize and validate a raw outcome identifier.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, ValidationError> {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(ValidationError("outcome id must not be empty".to_string()));
+        }
+        let mut normalized = String::with_capacity(trimmed.len());
+        let mut last_was_sep = false;
+        for c in trimmed.chars() {
+            if c.is_ascii_alphanumeric() {
+                normalized.push(c.to_ascii_lowercase());
+                last_was_sep = false;
+            } else if c == '-' || c.is_whitespace() || c == '_' {
+                if !last_was_sep && !normalized.is_empty() {
+                    normalized.push('-');
+                    last_was_sep = true;
+                }
+            } else {
+                return Err(ValidationError(format!(
+                    "outcome id contains invalid character '{c}'"
+                )));
+            }
+        }
+        while normalized.ends_with('-') {
+            normalized.pop();
+        }
+        if normalized.is_empty() {
+            return Err(ValidationError("outcome id must not be empty".to_string()));
+        }
+        if normalized.chars().count() > MAX_OUTCOME_ID_LEN {
+            return Err(ValidationError(format!(
+                "outcome id must be at most {MAX_OUTCOME_ID_LEN} characters"
+            )));
+        }
+        Ok(Self(normalized))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OutcomeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<OutcomeId> for String {
+    fn from(v: OutcomeId) -> Self {
+        v.0
+    }
+}
+
+impl<'de> Deserialize<'de> for OutcomeId {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        OutcomeId::new(s).map_err(serde::de::Error::custom)
+    }
+}
+
+// ── Claim expiry & unclaimed-funds disposition ───────────────────────────────
+
+/// Maximum number of outage extensions that may be applied to a claim window.
+pub const MAX_OUTAGE_EXTENSIONS: usize = 16;
+/// Maximum length (seconds) of a single outage extension.
+pub const MAX_OUTAGE_EXTENSION_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+/// A claim deadline expressed as a Unix timestamp (seconds).
+///
+/// Must be strictly positive; zero and negative timestamps are rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClaimDeadline(i64);
+
+impl ClaimDeadline {
+    pub fn new(unix_seconds: i64) -> Result<Self, ValidationError> {
+        if unix_seconds <= 0 {
+            Err(ValidationError(
+                "claim deadline must be a positive Unix timestamp".to_string(),
+            ))
+        } else {
+            Ok(Self(unix_seconds))
+        }
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Whether `now` (Unix seconds) is at or past the deadline.
+    pub fn is_expired_at(self, now: i64) -> bool {
+        now >= self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ClaimDeadline {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let n = i64::deserialize(de)?;
+        ClaimDeadline::new(n).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A single outage extension applied to a claim window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutageExtension {
+    /// Unix timestamp (seconds) at which the outage began.
+    pub started_at: i64,
+    /// Length of the extension in seconds; must be in
+    /// `1..=MAX_OUTAGE_EXTENSION_SECONDS`.
+    pub duration_seconds: i64,
+}
+
+impl OutageExtension {
+    pub fn new(started_at: i64, duration_seconds: i64) -> Result<Self, ValidationError> {
+        if started_at <= 0 {
+            return Err(ValidationError(
+                "outage start must be a positive Unix timestamp".to_string(),
+            ));
+        }
+        if duration_seconds <= 0 || duration_seconds > MAX_OUTAGE_EXTENSION_SECONDS {
+            return Err(ValidationError(format!(
+                "outage extension must be between 1 and {MAX_OUTAGE_EXTENSION_SECONDS} seconds"
+            )));
+        }
+        Ok(Self {
+            started_at,
+            duration_seconds,
+        })
+    }
+}
+
+/// Ordered list of outage extensions applied to a claim window.
+///
+/// Extensions must be strictly increasing by `started_at` and bounded in
+/// count by [`MAX_OUTAGE_EXTENSIONS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutageExtensionList(Vec<OutageExtension>);
+
+impl OutageExtensionList {
+    pub fn new(extensions: Vec<OutageExtension>) -> Result<Self, ValidationError> {
+        if extensions.len() > MAX_OUTAGE_EXTENSIONS {
+            return Err(ValidationError(format!(
+                "too many outage extensions: at most {MAX_OUTAGE_EXTENSIONS} allowed"
+            )));
+        }
+        for pair in extensions.windows(2) {
+            if pair[1].started_at <= pair[0].started_at {
+                return Err(ValidationError(
+                    "outage extensions must be strictly increasing by started_at".to_string(),
+                ));
+            }
+        }
+        Ok(Self(extensions))
+    }
+
+    pub fn as_slice(&self) -> &[OutageExtension] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Total extension seconds across all recorded outages.
+    pub fn total_seconds(&self) -> i64 {
+        self.0.iter().map(|e| e.duration_seconds).sum()
+    }
+
+    /// Effective deadline after applying all extensions to `base`.
+    pub fn effective_deadline(&self, base: ClaimDeadline) -> Result<ClaimDeadline, ValidationError> {
+        let total = self.total_seconds();
+        let extended = base
+            .get()
+            .checked_add(total)
+            .ok_or_else(|| ValidationError("claim deadline overflow".to_string()))?;
+        ClaimDeadline::new(extended)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutageExtensionList {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let raw = Vec::<OutageExtension>::deserialize(de)?;
+        OutageExtensionList::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Disposition of funds that remain unclaimed after the claim deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidualFundsDisposition {
+    /// Return residual funds to the pool creator.
+    ReturnToCreator,
+    /// Sweep residual funds into a governance-designated treasury.
+    SweepToTreasury,
+    /// Roll residual funds into a successor pool.
+    RollToSuccessor,
+}
+
+impl ResidualFundsDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResidualFundsDisposition::ReturnToCreator => "return_to_creator",
+            ResidualFundsDisposition::SweepToTreasury => "sweep_to_treasury",
+            ResidualFundsDisposition::RollToSuccessor => "roll_to_successor",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResidualFundsDisposition {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        match s.as_str() {
+            "return_to_creator" => Ok(ResidualFundsDisposition::ReturnToCreator),
+            "sweep_to_treasury" => Ok(ResidualFundsDisposition::SweepToTreasury),
+            "roll_to_successor" => Ok(ResidualFundsDisposition::RollToSuccessor),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid residual funds disposition '{other}': must be one of \
+                 return_to_creator, sweep_to_treasury, roll_to_successor"
+            ))),
+        }
+    }
+}
+
+/// Request to sweep residual unclaimed funds after the claim deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidualSweepRequest {
+    /// The deadline that must have elapsed before a sweep is permitted.
+    pub claim_deadline: ClaimDeadline,
+    /// Governance-approved disposition for the residual funds.
+    pub disposition: ResidualFundsDisposition,
+    /// Amount to sweep, in the pool's smallest unit; must be positive.
+    pub amount: QuoteAmount,
+}
+
+impl ResidualSweepRequest {
+    /// Verify the sweep is permitted at `now` (Unix seconds).
+    pub fn verify_not_before(&self, now: i64) -> Result<(), ValidationError> {
+        if self.claim_deadline.is_expired_at(now) {
+            Ok(())
+        } else {
+            Err(ValidationError(
+                "residual sweep is not permitted before the claim deadline".to_string(),
+            ))
+        }
+    }
+}
+
+// ── Emergency cancellation compensation ──────────────────────────────────────
+
+/// Compensation breakdown for an emergency cancellation.
+///
+/// All amounts are in the pool's smallest unit and must be non-negative. The
+/// conservation invariant is that `refund + fee + referral == escrow_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyCancellationCompensation {
+    /// Total escrowed amount being unwound.
+    pub escrow_total: i64,
+    /// Amount refunded to participants.
+    pub refund: i64,
+    /// Fee retained by the protocol.
+    pub fee: i64,
+    /// Referral payout, if any.
+    pub referral: i64,
+}
+
+impl EmergencyCancellationCompensation {
+    /// Build a compensation breakdown and enforce the conservation invariant.
+    pub fn new(
+        escrow_total: i64,
+        refund: i64,
+        fee: i64,
+        referral: i64,
+    ) -> Result<Self, ValidationError> {
+        for (name, value) in [
+            ("escrow_total", escrow_total),
+            ("refund", refund),
+            ("fee", fee),
+            ("referral", referral),
+        ] {
+            if value < 0 {
+                return Err(ValidationError(format!("{name} must not be negative")));
+            }
+        }
+        let sum = refund
+            .checked_add(fee)
+            .and_then(|v| v.checked_add(referral))
+            .ok_or_else(|| ValidationError("compensation overflow".to_string()))?;
+        if sum != escrow_total {
+            return Err(ValidationError(format!(
+                "compensation does not conserve escrow: refund+fee+referral ({sum}) != escrow_total ({escrow_total})"
+            )));
+        }
+        Ok(Self {
+            escrow_total,
+            refund,
+            fee,
+            referral,
+        })
+    }
+
+    /// Verify the conservation invariant holds for this breakdown.
+    pub fn is_conserved(&self) -> bool {
+        self.refund
+            .checked_add(self.fee)
+            .and_then(|v| v.checked_add(self.referral))
+            == Some(self.escrow_total)
+    }
+}
+
+// ── Contract capability registry ─────────────────────────────────────────────
+
+/// A single versioned entry point advertised by the capability registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityEntryPoint {
+    /// Stable entry point name (e.g. `"create_pool"`).
+    pub name: NonEmptyString,
+    /// Semantic version of the entry point.
+    pub version: NonEmptyString,
+    /// Whether the entry point is currently enabled.
+    pub enabled: bool,
+}
+
+/// A numeric limit advertised by the capability registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityLimit {
+    /// Limit name (e.g. `"max_participants"`).
+    pub name: NonEmptyString,
+    /// Limit value; must be non-negative.
+    pub value: i64,
+}
+
+impl CapabilityLimit {
+    pub fn new(name: impl Into<String>, value: i64) -> Result<Self, ValidationError> {
+        if value < 0 {
+            return Err(ValidationError("limit value must not be negative".to_string()));
+        }
+        Ok(Self {
+            name: NonEmptyString::new(name)?,
+            value,
+        })
+    }
+}
+
+/// Versioned capability registry response derived from the exact release
+/// artifact. Integrations use this to discover entry points, limits, and
+/// optional features, and to reject mismatched deployed code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRegistryResponse {
+    /// Registry schema version.
+    pub registry_version: NonEmptyString,
+    /// Contract release version (semver) the registry was derived from.
+    pub contract_version: NonEmptyString,
+    /// Digest of the exact release artifact (e.g. sha256 hex).
+    pub artifact_digest: NonEmptyString,
+    /// Versioned entry points exposed by the contract.
+    pub entry_points: Vec<CapabilityEntryPoint>,
+    /// Numeric limits enforced by the contract.
+    pub limits: Vec<CapabilityLimit>,
+    /// Optional feature flags supported by this release.
+    pub optional_features: Vec<NonEmptyString>,
+}
+
+impl CapabilityRegistryResponse {
+    /// Verify that the registry matches an expected artifact digest and
+    /// contract version, rejecting mismatched deployed code.
+    pub fn verify_matches(
+        &self,
+        expected_contract_version: &str,
+        expected_artifact_digest: &str,
+    ) -> Result<(), ValidationError> {
+        if self.contract_version.as_str() != expected_contract_version {
+            return Err(ValidationError(format!(
+                "contract version mismatch: registry has '{}', expected '{expected_contract_version}'",
+                self.contract_version.as_str()
+            )));
+        }
+        if self.artifact_digest.as_str() != expected_artifact_digest {
+            return Err(ValidationError(
+                "artifact digest mismatch: deployed code does not match registry".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an optional feature is advertised by this release.
+    pub fn supports_feature(&self, feature: &str) -> bool {
+        self.optional_features
+            .iter()
+            .any(|f| f.as_str() == feature)
+    }
+}
+
 // ── Payload size validation ──────────────────────────────────────────────────
 
 /// Check a list of free-form labels against a count cap and a per-item length cap.
@@ -925,5 +1339,113 @@ mod tests {
         let blank: Result<AccountDataDeletionRequest, _> =
             serde_json::from_str("{\"scope\":\"profile\",\"confirmation_token\":\"  \"}");
         assert!(blank.is_err());
+    }
+
+    #[test]
+    fn outcome_id_normalizes_and_is_stable() {
+        let a = OutcomeId::new("  Team A Wins  ").unwrap();
+        let b = OutcomeId::new("team-a-wins").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.as_str(), "team-a-wins");
+        assert_eq!(OutcomeId::new("YES").unwrap().as_str(), "yes");
+        assert_eq!(OutcomeId::new("a__b").unwrap().as_str(), "a-b");
+    }
+
+    #[test]
+    fn outcome_id_rejects_invalid() {
+        assert!(OutcomeId::new("").is_err());
+        assert!(OutcomeId::new("   ").is_err());
+        assert!(OutcomeId::new("---").is_err());
+        assert!(OutcomeId::new("bad/id").is_err());
+        assert!(OutcomeId::new("x".repeat(MAX_OUTCOME_ID_LEN + 1)).is_err());
+        let bad: Result<OutcomeId, _> = serde_json::from_str("\"\"");
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn claim_deadline_validation_and_expiry() {
+        assert!(ClaimDeadline::new(0).is_err());
+        assert!(ClaimDeadline::new(-1).is_err());
+        let d = ClaimDeadline::new(100).unwrap();
+        assert!(!d.is_expired_at(99));
+        assert!(d.is_expired_at(100));
+        assert!(d.is_expired_at(101));
+    }
+
+    #[test]
+    fn outage_extensions_validate_and_extend_deadline() {
+        assert!(OutageExtension::new(0, 10).is_err());
+        assert!(OutageExtension::new(10, 0).is_err());
+        assert!(OutageExtension::new(10, MAX_OUTAGE_EXTENSION_SECONDS + 1).is_err());
+
+        let list = OutageExtensionList::new(vec![
+            OutageExtension::new(10, 60).unwrap(),
+            OutageExtension::new(20, 120).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(list.total_seconds(), 180);
+        let base = ClaimDeadline::new(1_000).unwrap();
+        assert_eq!(list.effective_deadline(base).unwrap().get(), 1_180);
+
+        // Non-increasing order is rejected.
+        let bad = OutageExtensionList::new(vec![
+            OutageExtension::new(20, 60).unwrap(),
+            OutageExtension::new(20, 60).unwrap(),
+        ]);
+        assert!(bad.is_err());
+
+        // Too many extensions rejected.
+        let many: Vec<OutageExtension> = (0..=MAX_OUTAGE_EXTENSIONS)
+            .map(|i| OutageExtension::new(1 + i as i64, 1).unwrap())
+            .collect();
+        assert!(OutageExtensionList::new(many).is_err());
+    }
+
+    #[test]
+    fn residual_sweep_requires_elapsed_deadline() {
+        let req = ResidualSweepRequest {
+            claim_deadline: ClaimDeadline::new(500).unwrap(),
+            disposition: ResidualFundsDisposition::SweepToTreasury,
+            amount: QuoteAmount::new(10).unwrap(),
+        };
+        assert!(req.verify_not_before(499).is_err());
+        assert!(req.verify_not_before(500).is_ok());
+        let parsed: ResidualFundsDisposition =
+            serde_json::from_str("\"return_to_creator\"").unwrap();
+        assert_eq!(parsed, ResidualFundsDisposition::ReturnToCreator);
+        assert!(serde_json::from_str::<ResidualFundsDisposition>("\"burn\"").is_err());
+    }
+
+    #[test]
+    fn emergency_cancellation_compensation_conserves_escrow() {
+        let ok = EmergencyCancellationCompensation::new(1000, 800, 150, 50).unwrap();
+        assert!(ok.is_conserved());
+        // Conservation violations rejected.
+        assert!(EmergencyCancellationCompensation::new(1000, 800, 150, 0).is_err());
+        assert!(EmergencyCancellationCompensation::new(1000, 1200, 0, 0).is_err());
+        // Negative components rejected.
+        assert!(EmergencyCancellationCompensation::new(1000, -1, 1001, 0).is_err());
+    }
+
+    #[test]
+    fn capability_registry_verifies_artifact_and_features() {
+        let registry = CapabilityRegistryResponse {
+            registry_version: NonEmptyString::new("1").unwrap(),
+            contract_version: NonEmptyString::new("2.3.0").unwrap(),
+            artifact_digest: NonEmptyString::new("sha256:abc").unwrap(),
+            entry_points: vec![CapabilityEntryPoint {
+                name: NonEmptyString::new("create_pool").unwrap(),
+                version: NonEmptyString::new("1.0.0").unwrap(),
+                enabled: true,
+            }],
+            limits: vec![CapabilityLimit::new("max_participants", 100).unwrap()],
+            optional_features: vec![NonEmptyString::new("emergency_cancel").unwrap()],
+        };
+        assert!(registry.verify_matches("2.3.0", "sha256:abc").is_ok());
+        assert!(registry.verify_matches("2.4.0", "sha256:abc").is_err());
+        assert!(registry.verify_matches("2.3.0", "sha256:def").is_err());
+        assert!(registry.supports_feature("emergency_cancel"));
+        assert!(!registry.supports_feature("unknown"));
+        assert!(CapabilityLimit::new("x", -1).is_err());
     }
 }

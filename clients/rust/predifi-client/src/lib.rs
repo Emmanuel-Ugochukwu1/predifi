@@ -7,11 +7,81 @@
 use reqwest::{header::RETRY_AFTER, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, fmt, str::FromStr, time::Duration};
 use thiserror::Error;
 use url::Url;
 
 const API_PREFIX: &str = "api/v1/";
+
+/// Stable, position-independent identifier for a market outcome.
+///
+/// Outcome identity is decoupled from the positional `outcome` index used by
+/// legacy endpoints. The canonical encoding is a lowercase, hyphen-separated
+/// slug (for example `"yes"`, `"no"`, or `"team-a"`). Two outcomes are the
+/// same outcome if and only if their canonical encodings are equal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OutcomeId(String);
+
+impl OutcomeId {
+    /// Parse and canonicalize an outcome identifier.
+    ///
+    /// The input is trimmed, lowercased, and internal whitespace runs are
+    /// collapsed into single hyphens. Empty identifiers are rejected.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, OutcomeIdError> {
+        let canonical = canonicalize_outcome_id(raw.as_ref());
+        if canonical.is_empty() {
+            return Err(OutcomeIdError::Empty);
+        }
+        Ok(Self(canonical))
+    }
+
+    /// Return the canonical string encoding.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OutcomeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for OutcomeId {
+    type Err = OutcomeIdError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::new(raw)
+    }
+}
+
+/// Errors produced while constructing an [`OutcomeId`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OutcomeIdError {
+    /// The identifier contained no non-whitespace characters.
+    #[error("outcome identifier must not be empty")]
+    Empty,
+}
+
+fn canonicalize_outcome_id(raw: &str) -> String {
+    let mut canonical = String::with_capacity(raw.len());
+    let mut pending_separator = false;
+    for character in raw.trim().chars() {
+        if character.is_whitespace() || character == '-' || character == '_' {
+            pending_separator = !canonical.is_empty();
+            continue;
+        }
+        if pending_separator {
+            canonical.push('-');
+            pending_separator = false;
+        }
+        for lowered in character.to_lowercase() {
+            canonical.push(lowered);
+        }
+    }
+    canonical
+}
 
 /// Client for the read-only PrediFi HTTP API.
 #[derive(Clone, Debug)]
@@ -86,6 +156,61 @@ impl PredifiClient {
         self.get(self.api_url(&format!("pools/{pool_id}")), &()).await
     }
 
+    /// Fetch a market and its outcome odds, addressing outcomes by stable id.
+    pub async fn get_pool_by_outcome(
+        &self,
+        pool_id: i64,
+        outcome_id: &OutcomeId,
+    ) -> Result<PoolWithOdds, ClientError> {
+        let mut url = self.api_url(&format!("pools/{pool_id}"));
+        url.query_pairs_mut()
+            .append_pair("outcome_id", outcome_id.as_str());
+        self.get_url(url).await
+    }
+
+    /// Fetch the claim deadline and residual-funds disposition for a market.
+    pub async fn claim_deadline(&self, pool_id: i64) -> Result<ClaimDeadline, ClientError> {
+        self.get(self.api_url(&format!("pools/{pool_id}/claim-deadline")), &())
+            .await
+    }
+
+    /// Fetch the residual (unclaimed) funds sweep status for a market.
+    pub async fn residual_sweep(&self, pool_id: i64) -> Result<ResidualSweep, ClientError> {
+        self.get(self.api_url(&format!("pools/{pool_id}/residual-sweep")), &())
+            .await
+    }
+
+    /// Fetch the emergency-cancellation compensation breakdown for a market.
+    pub async fn emergency_cancellation(
+        &self,
+        pool_id: i64,
+    ) -> Result<EmergencyCancellation, ClientError> {
+        self.get(
+            self.api_url(&format!("pools/{pool_id}/emergency-cancellation")),
+            &(),
+        )
+        .await
+    }
+
+    /// Fetch the published contract capability registry.
+    pub async fn capability_registry(&self) -> Result<CapabilityRegistry, ClientError> {
+        self.get(self.api_url("capabilities"), &()).await
+    }
+
+    /// Fetch the capability registry and verify it matches the expected
+    /// release artifact.
+    ///
+    /// Returns [`ClientError::CapabilityMismatch`] when the deployed code does
+    /// not match the expected version, artifact digest, or required features.
+    pub async fn verify_capabilities(
+        &self,
+        expected: &CapabilityExpectation,
+    ) -> Result<CapabilityRegistry, ClientError> {
+        let registry = self.capability_registry().await?;
+        registry.verify(expected)?;
+        Ok(registry)
+    }
+
     /// Fetch protocol-wide aggregate statistics.
     pub async fn stats(&self, query: &StatsQuery) -> Result<ProtocolStats, ClientError> {
         self.get(self.api_url("stats"), query).await
@@ -118,9 +243,26 @@ impl PredifiClient {
         after: Option<&str>,
         limit: Option<u32>,
     ) -> Result<MarketPredictionsPage, ClientError> {
+        self.market_predictions_page_for_outcome(market_id, None, after, limit)
+            .await
+    }
+
+    /// Fetch one cursor-paginated page of predictions for a market, optionally
+    /// filtered to a stable outcome identifier.
+    pub async fn market_predictions_page_for_outcome(
+        &self,
+        market_id: i64,
+        outcome_id: Option<&OutcomeId>,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<MarketPredictionsPage, ClientError> {
         let mut url = self.api_url(&format!("markets/{market_id}/predictions"));
         url.query_pairs_mut()
             .append_pair("limit", &limit.unwrap_or(20).to_string());
+        if let Some(outcome_id) = outcome_id {
+            url.query_pairs_mut()
+                .append_pair("outcome_id", outcome_id.as_str());
+        }
         if let Some(cursor) = after {
             url.query_pairs_mut().append_pair("after", cursor);
         }
@@ -136,13 +278,30 @@ impl PredifiClient {
         market_id: i64,
         page_size: Option<u32>,
     ) -> Result<Vec<MarketPrediction>, ClientError> {
+        self.market_predictions_for_outcome(market_id, None, page_size)
+            .await
+    }
+
+    /// Fetch every cursor-paginated prediction for a market, optionally
+    /// filtered to a stable outcome identifier.
+    pub async fn market_predictions_for_outcome(
+        &self,
+        market_id: i64,
+        outcome_id: Option<&OutcomeId>,
+        page_size: Option<u32>,
+    ) -> Result<Vec<MarketPrediction>, ClientError> {
         let mut predictions = Vec::new();
         let mut after: Option<String> = None;
         let mut seen_cursors = HashSet::new();
 
         loop {
             let page = self
-                .market_predictions_page(market_id, after.as_deref(), page_size)
+                .market_predictions_page_for_outcome(
+                    market_id,
+                    outcome_id,
+                    after.as_deref(),
+                    page_size,
+                )
                 .await?;
             predictions.extend(page.predictions);
             match page.next_cursor {
@@ -405,6 +564,10 @@ pub enum ClientError {
     /// The server returned a cursor already seen in the same pagination run.
     #[error("market predictions pagination repeated cursor {cursor}")]
     Pagination { cursor: String },
+    /// The deployed contract capability registry does not match the expected
+    /// release artifact.
+    #[error("capability registry mismatch: {reason}")]
+    CapabilityMismatch { reason: String },
 }
 
 /// Structured API error details.
@@ -516,8 +679,108 @@ pub struct PoolList {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct OutcomeOdds {
     pub outcome: i32,
+    /// Stable semantic identifier for the outcome, when published by the API.
+    pub outcome_id: Option<OutcomeId>,
     pub stake: i64,
     pub odds: f64,
+}
+
+/// Claim deadline and unclaimed-funds disposition for a market.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ClaimDeadline {
+    pub pool_id: i64,
+    /// Unix timestamp (seconds) after which claims are no longer accepted.
+    pub claim_deadline: ApiTimestamp,
+    /// Whether governance has approved an outage extension.
+    pub extended: bool,
+    /// Optional extended deadline after an approved outage.
+    pub extended_deadline: Option<ApiTimestamp>,
+    /// Disposition applied to residual unclaimed funds.
+    pub residual_disposition: String,
+}
+
+/// Residual (unclaimed) funds sweep status for a market.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ResidualSweep {
+    pub pool_id: i64,
+    pub swept: bool,
+    pub swept_at: Option<ApiTimestamp>,
+    pub residual_amount: i64,
+    pub recipient: Option<String>,
+}
+
+/// Compensation breakdown for an emergency cancellation.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct EmergencyCancellation {
+    pub pool_id: i64,
+    pub cancelled_at: ApiTimestamp,
+    pub refunds: Vec<CompensationEntry>,
+    pub fees: Vec<CompensationEntry>,
+    pub referrals: Vec<CompensationEntry>,
+    /// Conservation check: total refunds + fees + referrals must equal escrow.
+    pub escrow_total: i64,
+}
+
+/// One participant's compensation entry.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CompensationEntry {
+    pub address: String,
+    pub amount: i64,
+}
+
+/// Versioned contract capability registry published for integrations.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CapabilityRegistry {
+    pub version: String,
+    pub artifact_digest: String,
+    pub entry_points: Vec<String>,
+    pub limits: CapabilityLimits,
+    pub optional_features: Vec<String>,
+}
+
+/// Numeric limits advertised by the capability registry.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CapabilityLimits {
+    pub max_outcomes: u32,
+    pub max_claim_delay_secs: u64,
+}
+
+/// Expected release artifact used to verify a deployed capability registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityExpectation {
+    pub version: String,
+    pub artifact_digest: String,
+    pub required_features: Vec<String>,
+}
+
+impl CapabilityRegistry {
+    /// Verify the registry matches the expected release artifact.
+    pub fn verify(&self, expected: &CapabilityExpectation) -> Result<(), ClientError> {
+        if self.version != expected.version {
+            return Err(ClientError::CapabilityMismatch {
+                reason: format!(
+                    "expected version {}, deployed {}",
+                    expected.version, self.version
+                ),
+            });
+        }
+        if self.artifact_digest != expected.artifact_digest {
+            return Err(ClientError::CapabilityMismatch {
+                reason: format!(
+                    "expected artifact digest {}, deployed {}",
+                    expected.artifact_digest, self.artifact_digest
+                ),
+            });
+        }
+        for feature in &expected.required_features {
+            if !self.optional_features.contains(feature) {
+                return Err(ClientError::CapabilityMismatch {
+                    reason: format!("required feature {feature} is not advertised"),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Full market details with outcome odds.
@@ -603,6 +866,8 @@ pub struct Prediction {
     pub pool_name: String,
     pub pool_result: Option<String>,
     pub outcome: i32,
+    /// Stable semantic identifier for the outcome, when published by the API.
+    pub outcome_id: Option<OutcomeId>,
     pub amount: i64,
     pub created_at: String,
 }
@@ -627,6 +892,8 @@ pub struct UserPrediction {
     pub pool_total_stake: i64,
     pub pool_result: Option<String>,
     pub user_outcome: i32,
+    /// Stable semantic identifier for the user's outcome, when published.
+    pub user_outcome_id: Option<OutcomeId>,
     pub user_amount: i64,
     pub is_winning_outcome: Option<bool>,
 }
@@ -648,6 +915,8 @@ pub struct MarketPrediction {
     pub pool_id: i64,
     pub user_address: String,
     pub outcome: i32,
+    /// Stable semantic identifier for the outcome, when published by the API.
+    pub outcome_id: Option<OutcomeId>,
     pub amount: i64,
     pub created_at: String,
 }
@@ -815,6 +1084,22 @@ mod tests {
         }))
     }
 
+    async fn capability_registry() -> impl IntoResponse {
+        Json(serde_json::json!({
+            "status": "success",
+            "data": {
+                "version": "1.2.0",
+                "artifact_digest": "sha256:abc123",
+                "entry_points": ["place_prediction", "claim"],
+                "limits": {
+                    "max_outcomes": 8,
+                    "max_claim_delay_secs": 2592000
+                },
+                "optional_features": ["outcome_ids", "emergency_cancellation"]
+            }
+        }))
+    }
+
     async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let app = Router::new()
             .route("/api/v1/markets/8/predictions", get(prediction_page))
@@ -823,6 +1108,7 @@ mod tests {
                 get(repeated_cursor_page),
             )
             .route("/api/v1/pools", get(pool_list))
+            .route("/api/v1/capabilities", get(capability_registry))
             .route("/api/v1/fees", get(rate_limited));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -900,6 +1186,70 @@ mod tests {
         assert!(matches!(
             result,
             Err(ClientError::Pagination { cursor }) if cursor == "repeated-cursor"
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn canonicalizes_outcome_ids() {
+        assert_eq!(OutcomeId::new("  Yes ").unwrap().as_str(), "yes");
+        assert_eq!(OutcomeId::new("Team_A").unwrap().as_str(), "team-a");
+        assert_eq!(OutcomeId::new("team   a").unwrap().as_str(), "team-a");
+        assert!(OutcomeId::new("   ").is_err());
+        assert_eq!("YES".parse::<OutcomeId>().unwrap(), OutcomeId::new("yes").unwrap());
+    }
+
+    #[tokio::test]
+    async fn verifies_matching_capability_registry() {
+        let (address, server) = start_server().await;
+        let client = PredifiClient::new(format!("http://{address}")).expect("client");
+
+        let expected = CapabilityExpectation {
+            version: "1.2.0".to_owned(),
+            artifact_digest: "sha256:abc123".to_owned(),
+            required_features: vec!["outcome_ids".to_owned()],
+        };
+        let registry = client
+            .verify_capabilities(&expected)
+            .await
+            .expect("matching registry");
+        assert_eq!(registry.limits.max_outcomes, 8);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_capability_registry() {
+        let (address, server) = start_server().await;
+        let client = PredifiClient::new(format!("http://{address}")).expect("client");
+
+        let wrong_version = CapabilityExpectation {
+            version: "9.9.9".to_owned(),
+            artifact_digest: "sha256:abc123".to_owned(),
+            required_features: vec![],
+        };
+        assert!(matches!(
+            client.verify_capabilities(&wrong_version).await,
+            Err(ClientError::CapabilityMismatch { .. })
+        ));
+
+        let wrong_digest = CapabilityExpectation {
+            version: "1.2.0".to_owned(),
+            artifact_digest: "sha256:deadbeef".to_owned(),
+            required_features: vec![],
+        };
+        assert!(matches!(
+            client.verify_capabilities(&wrong_digest).await,
+            Err(ClientError::CapabilityMismatch { .. })
+        ));
+
+        let missing_feature = CapabilityExpectation {
+            version: "1.2.0".to_owned(),
+            artifact_digest: "sha256:abc123".to_owned(),
+            required_features: vec!["nonexistent".to_owned()],
+        };
+        assert!(matches!(
+            client.verify_capabilities(&missing_feature).await,
+            Err(ClientError::CapabilityMismatch { .. })
         ));
         server.abort();
     }

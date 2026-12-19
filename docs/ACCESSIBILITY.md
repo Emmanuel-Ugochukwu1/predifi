@@ -135,6 +135,65 @@ the reason:
 No other rules are disabled. New exclusions must be justified in the PR that
 adds them.
 
+## Creator bonds (issue #413)
+
+Creator bonds are refundable deposits posted when a market is created and
+returned or forfeited based on objectively verifiable lifecycle outcomes
+(abandoned or invalid markets). Bond UI must not rely on colour, hover, or
+timing alone to convey status.
+
+### Announcements
+
+- **Bond status** — pending, locked, refundable, refunded, forfeited, and
+  disputed states are announced once per state change via `useAnnounce()`.
+  Pending/locked transitions are polite; forfeiture and dispute outcomes are
+  assertive.
+- **Refund and forfeit outcomes** — announce the outcome and the amount
+  (e.g. `"Bond refunded: 100 XLM"`, `"Bond forfeited: 100 XLM"`). Never
+  announce a bare status word; include the market and amount so the message is
+  meaningful out of context.
+- **Appeals** — opening the appeal dialog, submitting an appeal, and the
+  appeal decision (upheld / overturned) are each announced once. The appeal
+  window countdown must not re-announce on every tick; announce only when the
+  remaining time crosses a meaningful threshold (e.g. 24h, 1h, expired).
+- **Polling dedup** — bond status polling follows the same dedup rule as odds
+  and confirmation polling: identical consecutive messages are suppressed.
+
+### Keyboard and focus
+
+- Bond status badges are text + icon, never colour-only, and expose their
+  state through accessible text (not just a tooltip).
+- The appeal flow is fully operable by keyboard: open the dialog from the bond
+  panel, move through the reason field and submit button, close on Escape, and
+  restore focus to the element that opened the dialog.
+- After a refund/forfeit/appeal outcome, focus stays where the user was (or
+  moves to the outcome summary) rather than jumping to the top of the page.
+- Disabled bond actions (e.g. appeal after the window closes) remain focusable
+  and explain why they are unavailable via `aria-describedby`.
+
+### Checklist additions
+
+**Creator bonds (#413)**
+- [ ] Bond status is conveyed with text and an icon, not colour alone.
+- [ ] Pending, locked, refundable, refunded, forfeited, and disputed states are announced once per change via `useAnnounce()`.
+- [ ] Refund/forfeit announcements include the market and amount.
+- [ ] Appeal dialog traps focus, closes on Escape, and restores focus to its trigger.
+- [ ] Appeal window countdown does not re-announce on every polling tick.
+- [ ] Unavailable bond actions are focusable and explain why via `aria-describedby`.
+
+### Validation evidence for bond UI
+
+PRs that add or change bond-related UI must include:
+
+- Journey coverage under `frontend/tests/accessibility/journeys/` for the bond
+  panel and appeal flow, run in both the axe and keyboard-only passes.
+- Assertions on the live region text for each bond state transition and for
+  refund/forfeit/appeal outcomes.
+- A polling-dedup assertion proving the appeal countdown does not re-announce
+  on unchanged ticks.
+- Focus-restoration assertion for the appeal dialog.
+- The `pnpm lint` and `pnpm test -- accessibility` output pasted into the PR.
+
 ## What the audit changed
 
 - **Bypass blocks (2.4.1)** — added `<SkipLink />` to the root layout and

@@ -40,6 +40,26 @@ RECOVERY_DIR = "docs/migrations/recovery"
 POLICY_BASELINE = 13
 
 PHASES = {"expand", "migrate", "contract"}
+
+# Migrations that touch outcome identity, claim expiry, or emergency-cancellation
+# compensation must declare a backfill/rollback story so the data migration is
+# reviewable. See docs/migrations/expand-migrate-contract.md.
+SENSITIVE_TOPICS = {
+    "outcome-identity": (
+        r"\boutcome_id\b",
+        "outcome identity (stable semantic identifiers for market outcomes)",
+    ),
+    "claim-expiry": (
+        r"\bclaim(?:s|_expiry|_deadline|_expires_at|_window)\b|\bunclaimed\b",
+        "claim expiry / unclaimed-funds disposition",
+    ),
+    "emergency-compensation": (
+        r"\bemergency_cancel\w*\b|\bcompensat\w*\b|\brefund\w*\b",
+        "emergency-cancellation compensation semantics",
+    ),
+}
+BACKFILL_PATTERN = re.compile(r"\bUPDATE\b[\s\S]*?\bSET\b", re.I)
+=======
 RECOVERY_SECTIONS = (
     "## Change",
     "## Compatible application versions",
@@ -117,6 +137,33 @@ def incompatible_statements(sql: str) -> list[str]:
                     "ADD COLUMN ... NOT NULL without DEFAULT rejects inserts from the previous release"
                 )
     return problems
+
+
+def sensitive_topics(sql: str) -> list[tuple[str, str]]:
+    clean = strip_sql_noise(sql)
+    found: list[tuple[str, str]] = []
+    for key, (pattern, description) in SENSITIVE_TOPICS.items():
+        if re.search(pattern, clean, re.I):
+            found.append((key, description))
+    return found
+
+
+def check_sensitive_migration(sql: str, meta: dict[str, str], where: str, errors: list[str]) -> None:
+    topics = sensitive_topics(sql)
+    if not topics:
+        return
+    declared = {t.strip().lower() for t in meta.get("touches", "").split(",") if t.strip()}
+    for key, description in topics:
+        if key not in declared:
+            errors.append(
+                f"{where}: touches {description}; add '-- touches: {key}' and document the "
+                "backfill and rollback plan in the migration header"
+            )
+    if BACKFILL_PATTERN.search(strip_sql_noise(sql)) and not meta.get("backfill"):
+        errors.append(
+            f"{where}: contains a data backfill (UPDATE ... SET); add "
+            "'-- backfill: <how rows are populated and how it is resumable/reversible>'"
+        )
 
 
 def check_recovery_plan(root: Path, rel: str, where: str, errors: list[str]) -> None:
@@ -204,6 +251,8 @@ def main() -> int:
                 f"{where}: add '-- compatible-app-versions: ...' naming the releases that work "
                 "with the schema after this migration (e.g. 'previous and current')"
             )
+
+        check_sensitive_migration(sql, meta, where, errors)
 
         problems = incompatible_statements(sql)
         if problems and phase != "contract":

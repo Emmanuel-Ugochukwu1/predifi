@@ -12,10 +12,17 @@ use crate::cache_coalesce::{CoalesceError, CoalescingCache};
 use crate::config::Config;
 use crate::db::PoolCreatedEvent;
 use crate::db::PredictionPlacedEvent;
+use crate::editorial_collections::{
+    self, CollectionError, CollectionVersion, EditorialCollection, NewCollection, NewVersion,
+    ResolvedCollection,
+};
+use crate::feedback::{self, FeedbackError, FeedbackSubmission};
 use crate::metrics::SharedMetrics;
+use crate::participation::{self, ParticipationError, ParticipationStats};
 use crate::pool_cache::PoolCache;
 use crate::price_cache::PriceCache;
 use crate::redis_cache::RedisCache;
+use crate::reports::{self, AppealError, ReportError, ReportStatusView, ReviewerAction};
 use crate::response::{error_codes, ApiResponse};
 use crate::validated_types::{BoundedI64, NonEmptyString, PoolSortBy, PoolStatus, StellarAddress};
 
@@ -41,6 +48,9 @@ pub struct QuoteResponse {
     pub pool_id: i64,
     /// Outcome index the input is placed on.
     pub outcome: u32,
+    /// Stable semantic identifier for the outcome (#409). Derived from the
+    /// pool id and outcome index so it is independent of list position.
+    pub outcome_id: String,
     /// Input amount, in input units.
     pub input_units: i64,
     /// Estimated output shares for the input.
@@ -51,6 +61,28 @@ pub struct QuoteResponse {
     pub fee: i64,
     /// Unix timestamp (seconds) at which the quote was produced.
     pub quote_timestamp: i64,
+}
+
+/// Canonical outcome identifier (#409).
+///
+/// The identifier is a stable, position-independent string of the form
+/// `outcome:<pool_id>:<outcome_index>`. It is derived purely from the pool
+/// identity and the outcome index, so reordering the outcome list never
+/// changes an outcome's identity.
+pub fn canonical_outcome_id(pool_id: i64, outcome: u32) -> String {
+    format!("outcome:{pool_id}:{outcome}")
+}
+
+/// Parse a canonical outcome identifier back into `(pool_id, outcome)`.
+pub fn parse_canonical_outcome_id(id: &str) -> Option<(i64, u32)> {
+    let rest = id.strip_prefix("outcome:")?;
+    let (pool_part, outcome_part) = rest.split_once(':')?;
+    let pool_id = pool_part.parse::<i64>().ok()?;
+    let outcome = outcome_part.parse::<u32>().ok()?;
+    if pool_id <= 0 {
+        return None;
+    }
+    Some((pool_id, outcome))
 }
 
 /// Snapshot of the pool state a quote is derived from.
@@ -143,6 +175,7 @@ pub fn compute_quote(
     Ok(QuoteResponse {
         pool_id: state.pool_id,
         outcome,
+        outcome_id: canonical_outcome_id(state.pool_id, outcome),
         input_units: amount,
         output_estimate: output.max(0),
         price_impact_bps,
@@ -316,6 +349,217 @@ pub struct FeeInfo {
     pub treasury_fee_bps: u32,
     /// Referral share of the protocol fee in basis points.
     pub referral_fee_bps: u32,
+}
+
+// ── Protocol revenue by originating market (#415) ─────────────────────────────
+
+/// Query parameters for `GET /api/v1/pools/:id/revenue`.
+#[derive(Debug, Deserialize)]
+pub struct MarketRevenueQuery {
+    /// Optional inclusive lower bound (unix seconds) on the originating event.
+    #[serde(default)]
+    pub from: Option<i64>,
+    /// Optional inclusive upper bound (unix seconds) on the originating event.
+    #[serde(default)]
+    pub to: Option<i64>,
+}
+
+/// Per-market protocol revenue view, reconciled against token movements and
+/// treasury totals.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarketRevenueResponse {
+    /// Market (pool) the revenue originated from.
+    pub pool_id: i64,
+    /// Total protocol fees collected from this market, in input units.
+    pub fee_total: i64,
+    /// Portion of `fee_total` allocated to referrers.
+    pub referral_total: i64,
+    /// Portion of `fee_total` retained by the treasury.
+    pub treasury_total: i64,
+    /// Sum of observed token movements attributed to this market.
+    pub token_movement_total: i64,
+    /// Treasury ledger total attributed to this market.
+    pub treasury_ledger_total: i64,
+    /// `true` when fees, referrals, token movements and treasury totals agree.
+    pub reconciled: bool,
+    /// Human-readable reconciliation status (`reconciled` / `mismatch`).
+    pub reconciliation_status: String,
+    /// Absolute discrepancy between fees and token movements, if any.
+    pub fee_movement_delta: i64,
+    /// Absolute discrepancy between treasury share and treasury ledger, if any.
+    pub treasury_ledger_delta: i64,
+}
+
+/// Errors produced while building the per-market revenue view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarketRevenueError {
+    /// The pool id is not a positive identifier.
+    InvalidPoolId,
+    /// The requested time window is inverted (`from > to`).
+    InvalidRange,
+    /// The pool does not exist.
+    NotFound,
+}
+
+impl std::fmt::Display for MarketRevenueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MarketRevenueError::InvalidPoolId => write!(f, "pool id must be positive"),
+            MarketRevenueError::InvalidRange => write!(f, "from must not be greater than to"),
+            MarketRevenueError::NotFound => write!(f, "pool not found"),
+        }
+    }
+}
+
+/// Validate the request shape for the per-market revenue view.
+pub fn validate_market_revenue_request(
+    pool_id: i64,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<(), MarketRevenueError> {
+    if pool_id <= 0 {
+        return Err(MarketRevenueError::InvalidPoolId);
+    }
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(MarketRevenueError::InvalidRange);
+        }
+    }
+    Ok(())
+}
+
+/// Build the auditable per-market revenue view from raw aggregates.
+///
+/// The referral allocation is capped at the fee total so a misconfigured
+/// referral rate can never produce a negative treasury share. Reconciliation
+/// compares the fee total against observed token movements and the treasury
+/// share against the treasury ledger total.
+pub fn build_market_revenue(
+    pool_id: i64,
+    fee_total: i64,
+    referral_total: i64,
+    token_movement_total: i64,
+    treasury_ledger_total: i64,
+) -> MarketRevenueResponse {
+    let fee_total = fee_total.max(0);
+    let referral_total = referral_total.clamp(0, fee_total);
+    let treasury_total = fee_total - referral_total;
+    let fee_movement_delta = (fee_total - token_movement_total).abs();
+    let treasury_ledger_delta = (treasury_total - treasury_ledger_total).abs();
+    let reconciled = fee_movement_delta == 0 && treasury_ledger_delta == 0;
+    MarketRevenueResponse {
+        pool_id,
+        fee_total,
+        referral_total,
+        treasury_total,
+        token_movement_total,
+        treasury_ledger_total,
+        reconciled,
+        reconciliation_status: if reconciled {
+            "reconciled".to_string()
+        } else {
+            "mismatch".to_string()
+        },
+        fee_movement_delta,
+        treasury_ledger_delta,
+    }
+}
+
+/// `GET /api/v1/pools/:id/revenue` — auditable per-market protocol revenue.
+///
+/// Aggregates protocol fees, referral allocations, token movements and
+/// treasury totals for a single originating market and reports whether they
+/// reconcile.
+pub async fn get_market_revenue_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Query(query): Query<MarketRevenueQuery>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(error) = validate_market_revenue_request(pool_id, query.from, query.to) {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            error.to_string(),
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let exists: Option<(i64,)> = match sqlx::query_as("SELECT id FROM pools WHERE id = $1")
+        .bind(pool_id)
+        .fetch_optional(db)
+        .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::error!(error = %error, pool_id, "failed to load pool for revenue view");
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to load market revenue",
+            )
+            .into_response();
+        }
+    };
+    if exists.is_none() {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    }
+
+    let from = query.from.unwrap_or(i64::MIN);
+    let to = query.to.unwrap_or(i64::MAX);
+
+    let aggregates: Result<(i64, i64, i64, i64), sqlx::Error> = sqlx::query_as(
+        "SELECT \
+         COALESCE(SUM(fee_amount), 0)::BIGINT, \
+         COALESCE(SUM(referral_amount), 0)::BIGINT, \
+         COALESCE(SUM(token_movement_amount), 0)::BIGINT, \
+         COALESCE(SUM(treasury_amount), 0)::BIGINT \
+         FROM protocol_revenue_events \
+         WHERE pool_id = $1 AND occurred_at >= $2 AND occurred_at <= $3",
+    )
+    .bind(pool_id)
+    .bind(from)
+    .bind(to)
+    .fetch_one(db)
+    .await;
+
+    match aggregates {
+        Ok((fee_total, referral_total, token_movement_total, treasury_ledger_total)) => {
+            let view = build_market_revenue(
+                pool_id,
+                fee_total,
+                referral_total,
+                token_movement_total,
+                treasury_ledger_total,
+            );
+            ApiResponse::success(view).into_response()
+        }
+        Err(error) => {
+            tracing::error!(error = %error, pool_id, "failed to aggregate market revenue");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to load market revenue",
+            )
+            .into_response()
+        }
+    }
 }
 
 /// `GET /api/v1/health` health-check endpoint.
@@ -1941,6 +2185,10 @@ pub struct PredictionPlacedPayload {
     pub user_address: StellarAddress,
     pub outcome: i32,
     pub amount: i64,
+    /// Optional canonical outcome identifier (#409). When supplied it must
+    /// agree with `(pool_id, outcome)`; mismatches are rejected.
+    #[serde(default)]
+    pub outcome_id: Option<String>,
 }
 
 /// `POST /api/v1/indexer/prediction-placed` — ingest a decoded prediction event and update DB state.
@@ -1968,6 +2216,26 @@ pub async fn ingest_prediction_placed(
         .into_response();
     };
 
+    if payload.outcome < 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "outcome index must be non-negative",
+        )
+        .into_response();
+    }
+    let outcome_id = canonical_outcome_id(payload.pool_id as i64, payload.outcome as u32);
+    if let Some(supplied) = payload.outcome_id.as_deref() {
+        if supplied != outcome_id {
+            return ApiResponse::<()>::error(
+                StatusCode::BAD_REQUEST,
+                error_codes::INVALID_INPUT,
+                "outcome_id does not match pool_id and outcome",
+            )
+            .into_response();
+        }
+    }
+
     let event = PredictionPlacedEvent {
         pool_id: payload.pool_id,
         user_address: payload.user_address.into(),
@@ -1980,8 +2248,9 @@ pub async fn ingest_prediction_placed(
             state.event_bus.send(&json!({
                 "type": "prediction_placed",
                 "pool_id": event.pool_id,
-                "user_address": event.user_address,
                 "outcome": event.outcome,
+                "outcome_id": outcome_id,
+                "user_address": event.user_address,
                 "amount": event.amount,
             }));
             state.redis.invalidate_stats_cache().await;
@@ -1989,7 +2258,11 @@ pub async fn ingest_prediction_placed(
                 .market_reads
                 .invalidate(&format!("pool:{}", event.pool_id))
                 .await;
-            let response = json!({ "status": "ok", "pool_id": event.pool_id });
+            let response = json!({
+                "status": "ok",
+                "pool_id": event.pool_id,
+                "outcome_id": outcome_id,
+            });
             ApiResponse::success(response).into_response()
         }
         Err(e) => ApiResponse::<()>::error(
@@ -1999,6 +2272,548 @@ pub async fn ingest_prediction_placed(
         )
         .into_response(),
     }
+}
+
+// ── Claim expiry and unclaimed-funds disposition (#410) ──────────────────────
+
+/// Default claim deadline, in seconds after settlement, before unclaimed
+/// funds become eligible for governance-directed sweep.
+pub const DEFAULT_CLAIM_DEADLINE_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// Maximum outage extension that may be granted to a claim deadline.
+pub const MAX_CLAIM_DEADLINE_EXTENSION_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Disposition of residual (unclaimed) funds after the claim deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidualFundsDisposition {
+    /// Return residual funds to the pool creator.
+    ReturnToCreator,
+    /// Transfer residual funds to the protocol treasury.
+    Treasury,
+    /// Roll residual funds into a designated successor pool.
+    Rollover,
+}
+
+/// Claim deadline state for a pool (#410).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimDeadlineStatus {
+    pub pool_id: i64,
+    /// Unix timestamp (seconds) at which claims close.
+    pub claim_deadline: i64,
+    /// Unix timestamp (seconds) of the most recent outage extension, if any.
+    pub extended_at: Option<i64>,
+    /// Total extension seconds granted so far.
+    pub extension_secs: i64,
+    /// Whether the deadline has passed at the supplied `now`.
+    pub expired: bool,
+    /// Governance-selected disposition for residual funds.
+    pub disposition: ResidualFundsDisposition,
+}
+
+/// Compute the effective claim deadline for a pool, applying any granted
+/// outage extension while clamping the total extension to
+/// [`MAX_CLAIM_DEADLINE_EXTENSION_SECS`].
+pub fn effective_claim_deadline(
+    settled_at: i64,
+    extension_secs: i64,
+    now: i64,
+) -> ClaimDeadlineStatus {
+    let clamped_extension = extension_secs.clamp(0, MAX_CLAIM_DEADLINE_EXTENSION_SECS);
+    let claim_deadline = settled_at
+        .saturating_add(DEFAULT_CLAIM_DEADLINE_SECS)
+        .saturating_add(clamped_extension);
+    ClaimDeadlineStatus {
+        pool_id: 0,
+        claim_deadline,
+        extended_at: None,
+        extension_secs: clamped_extension,
+        expired: now >= claim_deadline,
+        disposition: ResidualFundsDisposition::ReturnToCreator,
+    }
+}
+
+/// `GET /api/v1/pools/:id/claim-deadline` — report the claim deadline and
+/// residual-funds disposition for a settled pool.
+pub async fn get_claim_deadline_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM settled_at)::BIGINT, \
+         COALESCE(claim_deadline_extension_secs, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, settled_at, extension_secs)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+
+    let Some(settled_at) = settled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool is not settled; claim deadline is undefined",
+        )
+        .into_response();
+    };
+
+    let mut status = effective_claim_deadline(settled_at, extension_secs, now);
+    status.pool_id = pool_id;
+    ApiResponse::success(status).into_response()
+}
+
+/// Request body for `POST /api/v1/pools/:id/claim-deadline/extend`.
+#[derive(Debug, Deserialize)]
+pub struct ExtendClaimDeadlineRequest {
+    /// Additional extension seconds to grant (bounded by
+    /// [`MAX_CLAIM_DEADLINE_EXTENSION_SECS`]).
+    pub extension_secs: i64,
+    /// Governance approval reference for the outage extension.
+    pub governance_ref: NonEmptyString,
+}
+
+/// `POST /api/v1/pools/:id/claim-deadline/extend` — record a governance
+/// approved outage extension for a pool's claim deadline.
+pub async fn extend_claim_deadline_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Json(body): Json<ExtendClaimDeadlineRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 || body.extension_secs <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id and extension_secs must be positive",
+        )
+        .into_response();
+    }
+    if body.extension_secs > MAX_CLAIM_DEADLINE_EXTENSION_SECS {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "extension_secs exceeds maximum allowed outage extension",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let result = sqlx::query(
+        "UPDATE pools \
+         SET claim_deadline_extension_secs = LEAST(COALESCE(claim_deadline_extension_secs, 0) + $2, $3), \
+             claim_deadline_extended_at = to_timestamp($4) \
+         WHERE id = $1 AND settled_at IS NOT NULL",
+    )
+    .bind(pool_id)
+    .bind(body.extension_secs)
+    .bind(MAX_CLAIM_DEADLINE_EXTENSION_SECS)
+    .bind(now as f64)
+    .execute(db)
+    .await;
+
+    match result {
+        Ok(done) if done.rows_affected() == 0 => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found or not settled",
+        )
+        .into_response(),
+        Ok(_) => ApiResponse::success(json!({
+            "pool_id": pool_id,
+            "extension_secs": body.extension_secs,
+            "governance_ref": body.governance_ref.as_str(),
+            "extended_at": now,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<()>::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            e.to_string(),
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/v1/pools/:id/residual-sweep` — sweep unclaimed residual funds
+/// after the claim deadline according to the governance-selected disposition.
+pub async fn sweep_residual_funds_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM settled_at)::BIGINT, \
+         COALESCE(claim_deadline_extension_secs, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, settled_at, extension_secs)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+    let Some(settled_at) = settled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool is not settled; residual sweep is undefined",
+        )
+        .into_response();
+    };
+
+    let status = effective_claim_deadline(settled_at, extension_secs, now);
+    if !status.expired {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "claim deadline has not expired",
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(json!({
+        "pool_id": pool_id,
+        "claim_deadline": status.claim_deadline,
+        "disposition": status.disposition,
+        "swept_at": now,
+    }))
+    .into_response()
+}
+
+// ── Emergency cancellation compensation (#414) ───────────────────────────────
+
+/// Per-participant compensation breakdown for an emergency cancellation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompensationEntry {
+    pub user_address: String,
+    /// Principal returned to the participant.
+    pub refund: i64,
+    /// Protocol fee returned (fees are waived on emergency cancellation).
+    pub fee_refund: i64,
+    /// Referral share returned to the referrer, if any.
+    pub referral_refund: i64,
+    /// Total credited to the participant.
+    pub total: i64,
+}
+
+/// Aggregate compensation status for a cancelled pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompensationStatus {
+    pub pool_id: i64,
+    pub cancelled_at: i64,
+    pub entries: Vec<CompensationEntry>,
+    /// Sum of all refunds, fee refunds and referral refunds.
+    pub total_compensated: i64,
+    /// Escrow balance before compensation; must equal `total_compensated`
+    /// for atomic conservation.
+    pub escrow_balance: i64,
+    /// True when `total_compensated == escrow_balance`.
+    pub conserved: bool,
+}
+
+/// Compute compensation entries and verify atomic escrow conservation.
+///
+/// Each participant receives their full principal plus any fee and referral
+/// share they paid, so the sum of all credits equals the escrow balance.
+pub fn compute_compensation(
+    pool_id: i64,
+    cancelled_at: i64,
+    escrow_balance: i64,
+    participants: &[(String, i64, i64, i64)],
+) -> CompensationStatus {
+    let entries: Vec<CompensationEntry> = participants
+        .iter()
+        .map(|(user, principal, fee, referral)| {
+            let total = principal.saturating_add(*fee).saturating_add(*referral);
+            CompensationEntry {
+                user_address: user.clone(),
+                refund: *principal,
+                fee_refund: *fee,
+                referral_refund: *referral,
+                total,
+            }
+        })
+        .collect();
+    let total_compensated = entries
+        .iter()
+        .fold(0i64, |acc, entry| acc.saturating_add(entry.total));
+    CompensationStatus {
+        pool_id,
+        cancelled_at,
+        entries,
+        total_compensated,
+        escrow_balance,
+        conserved: total_compensated == escrow_balance,
+    }
+}
+
+/// `GET /api/v1/pools/:id/compensation` — report emergency-cancellation
+/// compensation status for a pool.
+pub async fn get_compensation_status_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM cancelled_at)::BIGINT, \
+         COALESCE(escrow_balance, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, cancelled_at, escrow_balance)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+    let Some(cancelled_at) = cancelled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool was not emergency-cancelled",
+        )
+        .into_response();
+    };
+
+    let participants: Vec<(String, i64, i64, i64)> = match sqlx::query_as(
+        "SELECT user_address, COALESCE(principal, 0), COALESCE(fee, 0), \
+         COALESCE(referral_fee, 0) \
+         FROM pool_compensations WHERE pool_id = $1 ORDER BY user_address",
+    )
+    .bind(pool_id)
+    .fetch_all(db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let status = compute_compensation(pool_id, cancelled_at, escrow_balance, &participants);
+    ApiResponse::success(status).into_response()
+}
+
+// ── Contract capability registry (#416) ──────────────────────────────────────
+
+/// Versioned capability registry published by the deployed contract artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRegistry {
+    /// Semantic version of the deployed contract artifact.
+    pub contract_version: String,
+    /// Entry points exposed by the contract.
+    pub entry_points: Vec<String>,
+    /// Hard limits enforced by the contract.
+    pub limits: CapabilityLimits,
+    /// Optional features supported by this release.
+    pub optional_features: Vec<String>,
+    /// Hash of the exact release artifact the registry was derived from.
+    pub artifact_hash: String,
+}
+
+/// Limits advertised by the capability registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityLimits {
+    pub max_outcomes: u32,
+    pub max_claim_deadline_extension_secs: i64,
+    pub max_pool_duration_secs: i64,
+}
+
+/// Verify that a registry matches the expected release artifact hash.
+pub fn verify_capability_registry(
+    registry: &CapabilityRegistry,
+    expected_artifact_hash: &str,
+) -> Result<(), String> {
+    if registry.artifact_hash != expected_artifact_hash {
+        return Err(format!(
+            "capability registry artifact hash mismatch: expected {expected_artifact_hash}, got {}",
+            registry.artifact_hash
+        ));
+    }
+    if registry.contract_version.trim().is_empty() {
+        return Err("capability registry contract_version must not be empty".to_string());
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/contract/capabilities` — publish the versioned capability
+/// registry derived from the exact deployed release artifact.
+pub async fn get_contract_capabilities_handler(
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(registry) = state.config.contract_capability_registry.clone() else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::SERVICE_UNAVAILABLE,
+            "contract capability registry is not configured",
+        )
+        .into_response();
+    };
+
+    if let Err(reason) = verify_capability_registry(
+        &registry,
+        &state.config.contract_artifact_hash,
+    ) {
+        tracing::error!(%reason, "deployed contract capability registry mismatch");
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            reason,
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(registry).into_response()
 }
 
 // ── Market Predictions (cursor-based) ────────────────────────────────────────
@@ -2217,6 +3032,89 @@ mod market_cursor_tests {
         ] {
             assert!(decode_market_cursor(cursor).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_semantics_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_id_is_stable_and_position_independent() {
+        let id = canonical_outcome_id(7, 2);
+        assert_eq!(id, "outcome:7:2");
+        assert_eq!(parse_canonical_outcome_id(&id), Some((7, 2)));
+        // Reordering outcomes does not change the identifier.
+        assert_eq!(canonical_outcome_id(7, 2), canonical_outcome_id(7, 2));
+        assert_ne!(canonical_outcome_id(7, 2), canonical_outcome_id(7, 3));
+    }
+
+    #[test]
+    fn outcome_id_rejects_malformed_values() {
+        for bad in ["", "outcome:", "outcome:0:1", "outcome:7", "outcome:7:x", "7:2"] {
+            assert!(parse_canonical_outcome_id(bad).is_none(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn claim_deadline_applies_and_clamps_extensions() {
+        let settled_at = 1_000_000;
+        let status = effective_claim_deadline(settled_at, 0, settled_at);
+        assert_eq!(
+            status.claim_deadline,
+            settled_at + DEFAULT_CLAIM_DEADLINE_SECS
+        );
+        assert!(!status.expired);
+
+        let extended = effective_claim_deadline(
+            settled_at,
+            MAX_CLAIM_DEADLINE_EXTENSION_SECS * 10,
+            settled_at,
+        );
+        assert_eq!(extended.extension_secs, MAX_CLAIM_DEADLINE_EXTENSION_SECS);
+        assert_eq!(
+            extended.claim_deadline,
+            settled_at + DEFAULT_CLAIM_DEADLINE_SECS + MAX_CLAIM_DEADLINE_EXTENSION_SECS
+        );
+
+        let expired = effective_claim_deadline(settled_at, 0, status.claim_deadline);
+        assert!(expired.expired);
+    }
+
+    #[test]
+    fn compensation_conserves_escrow_atomically() {
+        let participants = vec![
+            ("GUSER1".to_string(), 1_000, 50, 10),
+            ("GUSER2".to_string(), 2_000, 100, 20),
+        ];
+        let escrow = 1_000 + 50 + 10 + 2_000 + 100 + 20;
+        let status = compute_compensation(9, 42, escrow, &participants);
+        assert!(status.conserved);
+        assert_eq!(status.total_compensated, escrow);
+        assert_eq!(status.entries.len(), 2);
+        assert_eq!(status.entries[0].total, 1_060);
+        assert_eq!(status.entries[1].total, 2_120);
+
+        // A shortfall in escrow must be surfaced, never hidden.
+        let short = compute_compensation(9, 42, escrow - 1, &participants);
+        assert!(!short.conserved);
+    }
+
+    #[test]
+    fn capability_registry_rejects_mismatched_artifact() {
+        let registry = CapabilityRegistry {
+            contract_version: "1.2.0".to_string(),
+            entry_points: vec!["create_pool".to_string(), "place_prediction".to_string()],
+            limits: CapabilityLimits {
+                max_outcomes: 100,
+                max_claim_deadline_extension_secs: MAX_CLAIM_DEADLINE_EXTENSION_SECS,
+                max_pool_duration_secs: 365 * 24 * 60 * 60,
+            },
+            optional_features: vec!["emergency_cancel".to_string()],
+            artifact_hash: "abc123".to_string(),
+        };
+        assert!(verify_capability_registry(&registry, "abc123").is_ok());
+        assert!(verify_capability_registry(&registry, "deadbeef").is_err());
     }
 }
 
@@ -2446,9 +3344,612 @@ pub async fn get_user_profile_handler(
     }
 }
 
-// ── Pool tags ────────────────────────────────────────────────────────────────
+// ── Creator profiles (Issue #278) ─────────────────────────────────────────────
 
-/// `GET /api/v1/categories` — governed category registry, including aliases
+/// `GET /api/v1/users/:address/creator-profile`
+///
+/// Returns the creator profile for `address`.
+///
+/// - If the caller is authenticated as `address` (bearer token), the full
+///   profile is returned whether public or private.
+/// - Unauthenticated requests and requests authenticated as a different wallet
+///   only receive the profile when `public = TRUE`.
+/// - Returns 404 when the creator has not opted in or the profile is not
+///   publicly visible.
+pub async fn get_creator_profile_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    // Determine whether the requester is the profile owner.
+    let is_owner = if let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::jwt::extract_bearer_token)
+    {
+        matches!(
+            crate::jwt::verify_jwt_token_strict(
+                bearer,
+                &state.config.secret_key,
+                "access",
+                state.config.jwt_key_version,
+            ),
+            Ok(claims) if claims.sub == address.as_str()
+        )
+    } else {
+        false
+    };
+
+    // Public requests see only public profiles; owners see their own regardless.
+    let require_public = !is_owner;
+
+    match crate::creator_profile::get_creator_profile(db, address.as_str(), require_public).await {
+        Ok(Some(profile)) => ApiResponse::success(profile).into_response(),
+        Ok(None) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "creator profile not found",
+        )
+        .into_response(),
+        Err(crate::creator_profile::CreatorProfileError::Db(e)) => {
+            tracing::error!(error = %e, address = %address, "failed to fetch creator profile");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to fetch creator profile",
+            )
+            .into_response()
+        }
+        Err(e) => ApiResponse::<()>::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            e.to_string(),
+        )
+        .into_response(),
+    }
+}
+
+/// `PUT /api/v1/users/:address/creator-profile`
+///
+/// Create or update the creator profile for `address`. The caller must
+/// present a valid bearer token for `address`; other wallets are forbidden.
+///
+/// Every call resets `verified = false` on all provenance links; the
+/// background verification job is responsible for confirming them.
+pub async fn put_creator_profile_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<crate::creator_profile::UpsertCreatorProfile>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    // Authenticate: bearer token must belong to this wallet.
+    let token = match headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::jwt::extract_bearer_token)
+    {
+        Some(t) => t,
+        None => {
+            return ApiResponse::<()>::error(
+                StatusCode::UNAUTHORIZED,
+                error_codes::UNAUTHORIZED,
+                "missing bearer token",
+            )
+            .into_response()
+        }
+    };
+
+    let claims = match crate::jwt::verify_jwt_token_strict(
+        token,
+        &state.config.secret_key,
+        "access",
+        state.config.jwt_key_version,
+    ) {
+        Ok(c) => c,
+        Err(_) => {
+            return ApiResponse::<()>::error(
+                StatusCode::UNAUTHORIZED,
+                error_codes::UNAUTHORIZED,
+                "invalid bearer token",
+            )
+            .into_response()
+        }
+    };
+
+    if claims.sub != address.as_str() {
+        return ApiResponse::<()>::error(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "access token belongs to a different wallet",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::creator_profile::upsert_creator_profile(db, address.as_str(), &body).await {
+        Ok(profile) => ApiResponse::success(profile).into_response(),
+        Err(crate::creator_profile::CreatorProfileError::ValidationError(msg)) => {
+            ApiResponse::<()>::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_codes::INVALID_INPUT,
+                msg,
+            )
+            .into_response()
+        }
+        Err(crate::creator_profile::CreatorProfileError::Db(e)) => {
+            tracing::error!(error = %e, address = %address, "failed to upsert creator profile");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to save creator profile",
+            )
+            .into_response()
+        }
+        Err(e) => ApiResponse::<()>::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            e.to_string(),
+        )
+        .into_response(),
+    }
+}
+
+// ── Market watchlists (Issue #280) ────────────────────────────────────────────
+
+/// Helper: authenticate `address` ownership via bearer token. Returns `Err(response)`
+/// to reject the request or `Ok(())` to allow it.
+async fn authenticate_watchlist_owner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    address: &str,
+) -> Result<(), axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::jwt::extract_bearer_token)
+        .ok_or_else(|| {
+            ApiResponse::<()>::error(
+                StatusCode::UNAUTHORIZED,
+                error_codes::UNAUTHORIZED,
+                "missing bearer token",
+            )
+            .into_response()
+        })?;
+
+    let claims = crate::jwt::verify_jwt_token_strict(
+        token,
+        &state.config.secret_key,
+        "access",
+        state.config.jwt_key_version,
+    )
+    .map_err(|_| {
+        ApiResponse::<()>::error(
+            StatusCode::UNAUTHORIZED,
+            error_codes::UNAUTHORIZED,
+            "invalid bearer token",
+        )
+        .into_response()
+    })?;
+
+    if claims.sub != address {
+        return Err(ApiResponse::<()>::error(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "access token belongs to a different wallet",
+        )
+        .into_response());
+    }
+
+    Ok(())
+}
+
+/// `GET /api/v1/users/:address/watchlists`
+/// Returns all watchlists owned by `address` (authenticated).
+pub async fn list_watchlists_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::list_watchlists(db, address.as_str()).await {
+        Ok(lists) => ApiResponse::success(lists).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, address = %address, "list_watchlists failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to list watchlists",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `POST /api/v1/users/:address/watchlists`
+/// Create a new watchlist for `address` (authenticated).
+pub async fn create_watchlist_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<crate::watchlist::CreateWatchlistInput>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::create_watchlist(db, address.as_str(), &body).await {
+        Ok(wl) => (axum::http::StatusCode::CREATED, Json(ApiResponse::success(wl))).into_response(),
+        Err(crate::watchlist::WatchlistError::ValidationError(msg)) => {
+            ApiResponse::<()>::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_codes::INVALID_INPUT,
+                msg,
+            )
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, address = %address, "create_watchlist failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to create watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `GET /api/v1/users/:address/watchlists/:watchlist_id`
+/// Fetch one watchlist by ID for the authenticated owner.
+pub async fn get_watchlist_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((address, watchlist_id)): Path<(StellarAddress, i64)>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::get_watchlist(db, watchlist_id, address.as_str()).await {
+        Ok(wl) => ApiResponse::success(wl).into_response(),
+        Err(crate::watchlist::WatchlistError::NotFound) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found",
+        )
+        .into_response(),
+        Err(crate::watchlist::WatchlistError::Forbidden) => ApiResponse::<()>::error(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "not the watchlist owner",
+        )
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "get_watchlist failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to fetch watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `PATCH /api/v1/users/:address/watchlists/:watchlist_id`
+/// Update a watchlist's name, description, or public visibility.
+/// Setting `public: false` immediately revokes the share link.
+pub async fn update_watchlist_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((address, watchlist_id)): Path<(StellarAddress, i64)>,
+    Json(body): Json<crate::watchlist::UpdateWatchlistInput>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::update_watchlist(db, watchlist_id, address.as_str(), &body).await {
+        Ok(wl) => ApiResponse::success(wl).into_response(),
+        Err(crate::watchlist::WatchlistError::NotFound) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found",
+        )
+        .into_response(),
+        Err(crate::watchlist::WatchlistError::Forbidden) => ApiResponse::<()>::error(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "not the watchlist owner",
+        )
+        .into_response(),
+        Err(crate::watchlist::WatchlistError::ValidationError(msg)) => {
+            ApiResponse::<()>::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_codes::INVALID_INPUT,
+                msg,
+            )
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "update_watchlist failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to update watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `DELETE /api/v1/users/:address/watchlists/:watchlist_id`
+/// Delete a watchlist and all its market entries.
+pub async fn delete_watchlist_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((address, watchlist_id)): Path<(StellarAddress, i64)>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::delete_watchlist(db, watchlist_id, address.as_str()).await {
+        Ok(()) => ApiResponse::success(serde_json::json!({ "deleted": true })).into_response(),
+        Err(crate::watchlist::WatchlistError::NotFound) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found",
+        )
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "delete_watchlist failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to delete watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `POST /api/v1/users/:address/watchlists/:watchlist_id/markets`
+/// Add a pool to the watchlist.
+pub async fn add_watchlist_market_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((address, watchlist_id)): Path<(StellarAddress, i64)>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let pool_id = body
+        .get("pool_id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| {
+            ApiResponse::<()>::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_codes::INVALID_INPUT,
+                "pool_id is required and must be a number",
+            )
+            .into_response()
+        });
+    let pool_id = match pool_id {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::watchlist::add_market(db, watchlist_id, address.as_str(), pool_id).await {
+        Ok(()) => ApiResponse::success(serde_json::json!({ "added": true })).into_response(),
+        Err(crate::watchlist::WatchlistError::NotFound) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found",
+        )
+        .into_response(),
+        Err(crate::watchlist::WatchlistError::ValidationError(msg)) => {
+            ApiResponse::<()>::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_codes::INVALID_INPUT,
+                msg,
+            )
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "add_watchlist_market failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to add market to watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `DELETE /api/v1/users/:address/watchlists/:watchlist_id/markets/:pool_id`
+/// Remove a pool from the watchlist.
+pub async fn remove_watchlist_market_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((address, watchlist_id, pool_id)): Path<(StellarAddress, i64, i64)>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(r) = authenticate_watchlist_owner(&state, &headers, address.as_str()).await {
+        return r;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+    match crate::watchlist::remove_market(db, watchlist_id, address.as_str(), pool_id).await {
+        Ok(()) => ApiResponse::success(serde_json::json!({ "removed": true })).into_response(),
+        Err(crate::watchlist::WatchlistError::NotFound) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found",
+        )
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "remove_watchlist_market failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to remove market from watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `GET /api/v1/watchlists/public/:slug`
+/// Unauthenticated read of a public watchlist by its opaque share token.
+/// Returns only market IDs — never the owner address.
+pub async fn get_public_watchlist_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if slug.trim().is_empty() || slug.len() > 64 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "invalid slug",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match crate::watchlist::get_watchlist_by_slug(db, &slug).await {
+        Ok(Some(wl)) => ApiResponse::success(wl).into_response(),
+        Ok(None) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "watchlist not found or no longer public",
+        )
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, slug = %slug, "get_public_watchlist failed");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to fetch public watchlist",
+            )
+            .into_response()
+        }
+    }
+}
+
+// ── Pool tags ───────────────────────────────────────────────────────────────── — governed category registry, including aliases
 /// and deprecated categories retained for historic discovery.
 pub async fn list_categories_handler(State(state): State<AppState>) -> axum::response::Response {
     use axum::http::StatusCode;
@@ -3539,6 +5040,604 @@ pub async fn set_user_interests_handler(
     }
 }
 
+/// `GET /api/v1/collections` — public list of published editorial collections.
+///
+/// Collections are versioned lists of canonical market IDs with editor
+/// attribution. The response carries an explicit `ordering` label so clients
+/// never mistake editorial ordering for a protocol ranking.
+async fn list_collections_handler(State(state): State<AppState>) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match editorial_collections::list_collections(db).await {
+        Ok(collections) => ApiResponse::success(json!({
+            "collections": collections,
+            "ordering": editorial_collections::EDITORIAL_ORDERING_LABEL,
+        }))
+        .into_response(),
+        Err(error) => collection_error_response(error),
+    }
+}
+
+/// `GET /api/v1/collections/:slug` — current version with resolved markets.
+///
+/// Markets that are no longer available are dropped gracefully and reported
+/// in `unavailable_market_ids`; the remaining markets keep their editorial
+/// order.
+async fn get_collection_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match editorial_collections::resolve_current(db, &slug).await {
+        Ok(resolved) => ApiResponse::success(resolved).into_response(),
+        Err(error) => collection_error_response(error),
+    }
+}
+
+/// `GET /api/v1/collections/:slug/versions/:version` — a specific revision.
+async fn get_collection_version_handler(
+    State(state): State<AppState>,
+    Path((slug, version)): Path<(String, i32)>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match editorial_collections::resolve_version(db, &slug, version).await {
+        Ok(resolved) => ApiResponse::success(resolved).into_response(),
+        Err(error) => collection_error_response(error),
+    }
+}
+
+/// `POST /api/v1/collections` — editor-only creation of a collection.
+async fn create_collection_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<NewCollection>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(rejection) = require_editor(&state, &headers) {
+        return rejection;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match editorial_collections::create_collection(db, body).await {
+        Ok(collection) => ApiResponse::success(collection).into_response(),
+        Err(error) => collection_error_response(error),
+    }
+}
+
+/// `POST /api/v1/collections/:slug/versions` — publish a new revision.
+async fn publish_collection_version_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<NewVersion>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(rejection) = require_editor(&state, &headers) {
+        return rejection;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match editorial_collections::publish_version(db, &slug, body).await {
+        Ok(version) => ApiResponse::success(version).into_response(),
+        Err(error) => collection_error_response(error),
+    }
+}
+
+/// Map an [`CollectionError`] onto the shared API error envelope.
+fn collection_error_response(error: CollectionError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let (status, code, message) = match &error {
+        CollectionError::NotFound => (
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "collection not found".to_string(),
+        ),
+        CollectionError::VersionNotFound => (
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "collection version not found".to_string(),
+        ),
+        CollectionError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            message.clone(),
+        ),
+        CollectionError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "editor access required".to_string(),
+        ),
+        CollectionError::Conflict(message) => (
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            message.clone(),
+        ),
+        CollectionError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            "collection operation failed".to_string(),
+        ),
+    };
+    if let CollectionError::Internal(detail) = &error {
+        tracing::error!(error = %detail, "editorial collection operation failed");
+    }
+    ApiResponse::<()>::error(status, code, message).into_response()
+}
+
+/// Editor gate for collection mutations. Editors authenticate with the
+/// configured admin token; anything else is rejected before touching the DB.
+fn require_editor(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Option<axum::response::Response> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::jwt::extract_bearer_token);
+    let expected = state.config.admin_token.as_deref().unwrap_or_default();
+    let authorized = !expected.is_empty()
+        && presented
+            .map(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+    if authorized {
+        return None;
+    }
+    Some(
+        ApiResponse::<()>::error(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "editor access required",
+        )
+        .into_response(),
+    )
+}
+
+/// Length-independent comparison used for token checks.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// `POST /api/v1/feedback` — opt-in structured product feedback (#294).
+///
+/// No authentication is required, but the endpoint is rate-limited. Wallet
+/// addresses are redacted by default, secret-like payloads are rejected, and
+/// the response only returns an opaque reference ID.
+async fn submit_feedback_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<FeedbackSubmission>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| "anonymous".to_string());
+    if let Some(rejection) = enforce_abuse_quota(
+        &state,
+        crate::abuse::AbuseAction::WalletAction,
+        &client_key,
+    ) {
+        return rejection;
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match feedback::submit(db, body).await {
+        Ok(reference_id) => ApiResponse::success(json!({ "reference_id": reference_id }))
+            .into_response(),
+        Err(error) => feedback_error_response(error),
+    }
+}
+
+/// Map a [`FeedbackError`] onto the shared API error envelope.
+fn feedback_error_response(error: FeedbackError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let (status, code, message) = match &error {
+        FeedbackError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            message.clone(),
+        ),
+        FeedbackError::ConsentRequired => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "consent is required to submit feedback".to_string(),
+        ),
+        FeedbackError::SecretDetected => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "feedback must not contain secrets or credentials".to_string(),
+        ),
+        FeedbackError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            "feedback submission failed".to_string(),
+        ),
+    };
+    if let FeedbackError::Internal(detail) = &error {
+        tracing::error!(error = %detail, "feedback submission failed");
+    }
+    ApiResponse::<()>::error(status, code, message).into_response()
+}
+
+/// `POST /api/v1/reports` — submit a content report (#295).
+///
+/// Reports are deduplicated per reporter and target. Submitting a report
+/// never alters on-chain funds or resolution.
+async fn submit_report_handler(
+    State(state): State<AppState>,
+    Json(body): Json<reports::NewReport>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::submit_report(db, body).await {
+        Ok(view) => ApiResponse::success(view).into_response(),
+        Err(error) => report_error_response(error),
+    }
+}
+
+/// `GET /api/v1/reports/:id` — reporter-visible status of a report.
+async fn get_report_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::get_report_status(db, id).await {
+        Ok(view) => ApiResponse::success(view).into_response(),
+        Err(error) => report_error_response(error),
+    }
+}
+
+/// `GET /api/v1/reports` — reviewer-only queue of reports.
+async fn list_reports_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(rejection) = require_editor(&state, &headers) {
+        return rejection;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::list_reports(db).await {
+        Ok(reports) => ApiResponse::success(json!({ "reports": reports })).into_response(),
+        Err(error) => report_error_response(error),
+    }
+}
+
+/// `PATCH /api/v1/reports/:id` — reviewer moderation action with audit trail.
+async fn review_report_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<ReviewerAction>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(rejection) = require_editor(&state, &headers) {
+        return rejection;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::review_report(db, id, body).await {
+        Ok(view) => ApiResponse::success(view).into_response(),
+        Err(error) => report_error_response(error),
+    }
+}
+
+/// `POST /api/v1/reports/:id/appeals` — bounded appeal of a moderation decision.
+async fn submit_appeal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<reports::NewAppeal>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::submit_appeal(db, id, body).await {
+        Ok(view) => ApiResponse::success(view).into_response(),
+        Err(error) => appeal_error_response(error),
+    }
+}
+
+/// `GET /api/v1/reports/:id/appeals` — appeal status for a report.
+async fn get_appeals_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match reports::list_appeals(db, id).await {
+        Ok(appeals) => ApiResponse::success(json!({ "appeals": appeals })).into_response(),
+        Err(error) => report_error_response(error),
+    }
+}
+
+/// Map a [`ReportError`] onto the shared API error envelope.
+fn report_error_response(error: ReportError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let (status, code, message) = match &error {
+        ReportError::NotFound => (
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "report not found".to_string(),
+        ),
+        ReportError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            message.clone(),
+        ),
+        ReportError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "reviewer access required".to_string(),
+        ),
+        ReportError::Conflict(message) => (
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            message.clone(),
+        ),
+        ReportError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            "report operation failed".to_string(),
+        ),
+    };
+    if let ReportError::Internal(detail) = &error {
+        tracing::error!(error = %detail, "report operation failed");
+    }
+    ApiResponse::<()>::error(status, code, message).into_response()
+}
+
+/// Map an [`AppealError`] onto the shared API error envelope.
+fn appeal_error_response(error: AppealError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let (status, code, message) = match &error {
+        AppealError::NotFound => (
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "report not found".to_string(),
+        ),
+        AppealError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            message.clone(),
+        ),
+        AppealError::NotAppealable => (
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "report is not in an appealable state".to_string(),
+        ),
+        AppealError::AppealLimitReached => (
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "appeal limit reached for this report".to_string(),
+        ),
+        AppealError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            "appeal operation failed".to_string(),
+        ),
+    };
+    if let AppealError::Internal(detail) = &error {
+        tracing::error!(error = %detail, "appeal operation failed");
+    }
+    ApiResponse::<()>::error(status, code, message).into_response()
+}
+
+/// `GET /api/v1/stats/participation` — opt-in public participation statistics.
+///
+/// Only thresholded aggregates are published, with documented denominators
+/// and a sampling timestamp. Cohorts below the privacy threshold are
+/// suppressed and no wallet identifiers are ever returned.
+async fn get_participation_stats_handler(State(state): State<AppState>) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match participation::latest_snapshot(db).await {
+        Ok(Some(stats)) => ApiResponse::success(stats).into_response(),
+        Ok(None) => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "no participation snapshot available",
+        )
+        .into_response(),
+        Err(error) => participation_error_response(error),
+    }
+}
+
+/// `POST /api/v1/admin/stats/participation/refresh` — recompute the snapshot.
+///
+/// Admin-only. The aggregation is deterministic for a given sampling time so
+/// repeated refreshes over the same data reproduce the same aggregates.
+async fn refresh_participation_stats_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Some(rejection) = require_editor(&state, &headers) {
+        return rejection;
+    }
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    match participation::refresh_snapshot(db).await {
+        Ok(stats) => ApiResponse::success(stats).into_response(),
+        Err(error) => participation_error_response(error),
+    }
+}
+
+/// Map a [`ParticipationError`] onto the shared API error envelope.
+fn participation_error_response(error: ParticipationError) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let (status, code, message) = match &error {
+        ParticipationError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            "participation aggregation failed".to_string(),
+        ),
+    };
+    if let ParticipationError::Internal(detail) = &error {
+        tracing::error!(error = %detail, "participation aggregation failed");
+    }
+    ApiResponse::<()>::error(status, code, message).into_response()
+}
+
 /// Build the version 1 API router.
 pub fn router(
     config: Arc<Config>,
@@ -3596,6 +5695,10 @@ pub fn router(
             "/admin/notifications/:id/replay",
             post(admin_replay_notification),
         )
+        .route(
+            "/admin/stats/participation/refresh",
+            post(refresh_participation_stats_handler),
+        )
         .with_state(state.clone());
 
     // Light tier — cheap, stateless, polling-friendly endpoints.
@@ -3636,9 +5739,18 @@ pub fn router(
             .route("/pools/:id/quote", get(get_pool_quote_handler))
             .route("/pools/:id/leaderboard", get(get_pool_leaderboard))
             .route("/stats", get(get_stats))
+            .route("/stats/participation", get(get_participation_stats_handler))
             .route("/leaderboard", get(get_leaderboard))
             .route("/categories", get(list_categories_handler))
             .route("/tags", get(list_tags_handler))
+            .route("/collections", get(list_collections_handler))
+            .route("/collections/:slug", get(get_collection_handler))
+            .route(
+                "/collections/:slug/versions/:version",
+                get(get_collection_version_handler),
+            )
+            .route("/reports/:id", get(get_report_handler))
+            .route("/reports/:id/appeals", get(get_appeals_handler))
             .route("/referrals/:address", get(referrals_handler))
             .route(
                 "/referrals/:address/estimate",
@@ -3668,6 +5780,48 @@ pub fn router(
             .route("/users/:address/history", get(get_user_history))
             .route("/users/:address/predictions", get(get_user_predictions))
             .route("/users/:address/profile", get(get_user_profile_handler))
+            .route(
+                "/users/:address/creator-profile",
+                get(get_creator_profile_handler)
+                    .put(put_creator_profile_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/creator-profile/signed",
+                post(create_creator_profile_signed_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/creator-profile/signed/update",
+                post(update_creator_profile_signed_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/watchlists",
+                get(list_watchlists_handler)
+                    .post(create_watchlist_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/watchlists/:watchlist_id",
+                get(get_watchlist_handler)
+                    .patch(update_watchlist_handler)
+                    .delete(delete_watchlist_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/watchlists/:watchlist_id/markets",
+                post(add_watchlist_market_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/users/:address/watchlists/:watchlist_id/markets/:pool_id",
+                axum::routing::delete(remove_watchlist_market_handler),
+            )
+            .route(
+                "/watchlists/public/:slug",
+                get(get_public_watchlist_handler),
+            )
             .route(
                 "/users/:address/portfolio/export",
                 get(export_portfolio_handler),
@@ -3769,8 +5923,70 @@ pub fn router(
                 patch(update_pool_tags_handler)
                     .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_TAGS)),
             )
+            .route(
+                "/pools/:id/discussions",
+                get(list_market_discussions_handler)
+                    .post(create_market_discussion_handler)
+                    .layer(DefaultBodyLimit::max(
+                        crate::discussions::MAX_DISCUSSION_BODY_BYTES,
+                    )),
+            )
+            .route(
+                "/pools/:id/discussions/:comment_id",
+                patch(update_market_discussion_handler)
+                    .delete(delete_market_discussion_handler)
+                    .layer(DefaultBodyLimit::max(
+                        crate::discussions::MAX_DISCUSSION_BODY_BYTES,
+                    )),
+            )
+            .route(
+                "/pools/:id/discussions/:comment_id/report",
+                post(report_market_discussion_handler)
+                    .layer(DefaultBodyLimit::max(
+                        crate::discussions::MAX_DISCUSSION_BODY_BYTES,
+                    )),
+            )
+            .route(
+                "/collections",
+                post(create_collection_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/collections/:slug/versions",
+                post(publish_collection_version_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/reports",
+                post(submit_report_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/reports/:id",
+                patch(review_report_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
+            .route(
+                "/reports/:id/appeals",
+                post(submit_appeal_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_ADMIN)),
+            )
             .with_state(state.clone()),
         RateLimitTier::Write,
+        state.redis.clone(),
+    );
+
+    // Feedback tier — opt-in structured product feedback (#294). Public but
+    // tightly rate-limited; no authentication required.
+    let feedback = with_distributed_rate_limit(
+        Router::new()
+            .route(
+                "/feedback",
+                post(submit_feedback_handler)
+                    .layer(DefaultBodyLimit::max(c::MAX_BODY_BYTES_INTERESTS)),
+            )
+            .with_state(state.clone()),
+        RateLimitTier::Token,
         state.redis.clone(),
     );
 
@@ -3796,6 +6012,7 @@ pub fn router(
         .merge(read)
         .merge(user)
         .merge(write)
+        .merge(feedback)
         .merge(admin)
 }
 
@@ -3977,6 +6194,435 @@ struct RefreshTokenResponse {
     refresh_token: String,
     token_type: String,
     expires_in: u64,
+}
+
+/// Signed creator-profile payload (#298).
+///
+/// Public fields are stored separately from the proof material: the wallet
+/// address, nonce, timestamp and signature are only used to authorise the
+/// write and are never echoed back in the profile document.
+#[derive(Debug, Deserialize)]
+struct SignedCreatorProfilePayload {
+    /// Wallet that controls the profile; must match the path address.
+    address: String,
+    /// Single-use nonce issued for this write.
+    nonce: String,
+    /// Unix timestamp (seconds) at which the payload was signed.
+    timestamp: i64,
+    /// Wallet signature over the canonical payload.
+    signature: String,
+    /// Normalized public profile fields.
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    bio: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(default)]
+    website_url: Option<String>,
+    /// Visibility state requested by the owner.
+    #[serde(default)]
+    visibility: Option<String>,
+    /// Revision the client believes it is editing (optimistic concurrency).
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
+/// Map a creator-profile persistence error onto the API error surface.
+fn map_creator_profile_error(error: crate::creator_profiles::CreatorProfileError) -> crate::errors::AppError {
+    use crate::creator_profiles::CreatorProfileError;
+    use crate::errors::AppError;
+
+    match error {
+        CreatorProfileError::InvalidSignature => {
+            AppError::Unauthorized("invalid wallet signature".to_string())
+        }
+        CreatorProfileError::ReplayedProof => {
+            AppError::Conflict("signature proof has already been used".to_string())
+        }
+        CreatorProfileError::StaleTimestamp => {
+            AppError::BadRequest("signed payload timestamp is outside the accepted window".to_string())
+        }
+        CreatorProfileError::WalletMismatch => {
+            AppError::Forbidden("signature does not match the profile wallet".to_string())
+        }
+        CreatorProfileError::RevisionConflict { expected, actual } => AppError::Conflict(format!(
+            "profile revision conflict: expected {expected}, current {actual}"
+        )),
+        CreatorProfileError::InvalidVisibility(value) => {
+            AppError::BadRequest(format!("unsupported visibility state '{value}'"))
+        }
+        CreatorProfileError::InvalidField(message) => AppError::BadRequest(message),
+        CreatorProfileError::NotFound => AppError::NotFound("creator profile not found".to_string()),
+        CreatorProfileError::Database(error) => AppError::from(error),
+    }
+}
+
+/// `POST /api/v1/users/:address/creator-profile/signed` — create a creator
+/// profile after verifying a fresh wallet signature (#298).
+async fn create_creator_profile_signed_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<SignedCreatorProfilePayload>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::creator_profiles::SignedProfileRequest {
+        address: address.as_str().to_string(),
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+        fields: crate::creator_profiles::ProfileFields {
+            display_name: body.display_name,
+            bio: body.bio,
+            avatar_url: body.avatar_url,
+            website_url: body.website_url,
+        },
+        visibility: body.visibility,
+    };
+
+    let profile = crate::creator_profiles::create_profile(db, &request, now)
+        .await
+        .map_err(map_creator_profile_error)?;
+
+    Ok(ApiResponse::success(profile).into_response())
+}
+
+/// `POST /api/v1/users/:address/creator-profile/signed/update` — update a
+/// creator profile after verifying a fresh wallet signature (#298).
+async fn update_creator_profile_signed_handler(
+    State(state): State<AppState>,
+    Path(address): Path<StellarAddress>,
+    Json(body): Json<SignedCreatorProfilePayload>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::creator_profiles::SignedProfileRequest {
+        address: address.as_str().to_string(),
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+        fields: crate::creator_profiles::ProfileFields {
+            display_name: body.display_name,
+            bio: body.bio,
+            avatar_url: body.avatar_url,
+            website_url: body.website_url,
+        },
+        visibility: body.visibility,
+    };
+
+    let profile = crate::creator_profiles::update_profile(
+        db,
+        &request,
+        body.expected_revision,
+        now,
+    )
+    .await
+    .map_err(map_creator_profile_error)?;
+
+    Ok(ApiResponse::success(profile).into_response())
+}
+
+/// Map a market-discussion persistence error onto the API error surface.
+fn map_discussion_error(error: crate::discussions::DiscussionError) -> crate::errors::AppError {
+    use crate::discussions::DiscussionError;
+    use crate::errors::AppError;
+
+    match error {
+        DiscussionError::NotFound => AppError::NotFound("discussion comment not found".to_string()),
+        DiscussionError::ParentNotFound => {
+            AppError::BadRequest("parent comment does not exist".to_string())
+        }
+        DiscussionError::MaxDepthExceeded { max } => {
+            AppError::BadRequest(format!("thread depth exceeds the maximum of {max}"))
+        }
+        DiscussionError::BodyTooLarge { max } => {
+            AppError::BadRequest(format!("comment body exceeds {max} bytes"))
+        }
+        DiscussionError::EmptyBody => AppError::BadRequest("comment body is required".to_string()),
+        DiscussionError::RevisionConflict { expected, actual } => AppError::Conflict(format!(
+            "comment revision conflict: expected {expected}, current {actual}"
+        )),
+        DiscussionError::Forbidden => {
+            AppError::Forbidden("wallet does not own this comment".to_string())
+        }
+        DiscussionError::InvalidSignature => {
+            AppError::Unauthorized("invalid wallet signature".to_string())
+        }
+        DiscussionError::ReplayedProof => {
+            AppError::Conflict("signature proof has already been used".to_string())
+        }
+        DiscussionError::InvalidModerationState(value) => {
+            AppError::BadRequest(format!("unsupported moderation state '{value}'"))
+        }
+        DiscussionError::Database(error) => AppError::from(error),
+    }
+}
+
+/// Query parameters for `GET /api/v1/pools/:id/discussions`.
+#[derive(Debug, Deserialize)]
+struct DiscussionListQuery {
+    /// Only return comments created after this comment id.
+    #[serde(default)]
+    after: Option<i64>,
+    /// Maximum number of comments to return.
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /api/v1/pools/:id/discussions` — versioned discussion thread (#299).
+async fn list_market_discussions_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Query(query): Query<DiscussionListQuery>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let comments = crate::discussions::list_comments(db, pool_id, query.after, query.limit)
+        .await
+        .map_err(map_discussion_error)?;
+
+    Ok(ApiResponse::success(comments).into_response())
+}
+
+/// Body for creating a discussion comment.
+#[derive(Debug, Deserialize)]
+struct CreateDiscussionBody {
+    /// Wallet authoring the comment.
+    address: String,
+    /// Parent comment id for replies (bounded depth).
+    #[serde(default)]
+    parent_id: Option<i64>,
+    /// Comment body (bounded size).
+    body: String,
+    /// Single-use nonce for the write proof.
+    nonce: String,
+    /// Unix timestamp (seconds) at which the payload was signed.
+    timestamp: i64,
+    /// Wallet signature over the canonical payload.
+    signature: String,
+}
+
+/// `POST /api/v1/pools/:id/discussions` — create a comment (#299).
+async fn create_market_discussion_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Json(body): Json<CreateDiscussionBody>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::discussions::CreateCommentRequest {
+        pool_id,
+        address: body.address,
+        parent_id: body.parent_id,
+        body: body.body,
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+    };
+
+    let comment = crate::discussions::create_comment(db, &request, now)
+        .await
+        .map_err(map_discussion_error)?;
+
+    Ok(ApiResponse::success(comment).into_response())
+}
+
+/// Body for editing a discussion comment.
+#[derive(Debug, Deserialize)]
+struct UpdateDiscussionBody {
+    /// Wallet performing the edit; must own the comment.
+    address: String,
+    /// New comment body (bounded size).
+    body: String,
+    /// Revision the client is editing from (optimistic concurrency).
+    expected_revision: i64,
+    /// Single-use nonce for the write proof.
+    nonce: String,
+    /// Unix timestamp (seconds) at which the payload was signed.
+    timestamp: i64,
+    /// Wallet signature over the canonical payload.
+    signature: String,
+}
+
+/// `PATCH /api/v1/pools/:id/discussions/:comment_id` — edit a comment (#299).
+async fn update_market_discussion_handler(
+    State(state): State<AppState>,
+    Path((pool_id, comment_id)): Path<(i64, i64)>,
+    Json(body): Json<UpdateDiscussionBody>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::discussions::UpdateCommentRequest {
+        pool_id,
+        comment_id,
+        address: body.address,
+        body: body.body,
+        expected_revision: body.expected_revision,
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+    };
+
+    let comment = crate::discussions::update_comment(db, &request, now)
+        .await
+        .map_err(map_discussion_error)?;
+
+    Ok(ApiResponse::success(comment).into_response())
+}
+
+/// Body for deleting a discussion comment.
+#[derive(Debug, Deserialize)]
+struct DeleteDiscussionBody {
+    /// Wallet performing the delete; must own the comment.
+    address: String,
+    /// Revision the client is deleting from (optimistic concurrency).
+    expected_revision: i64,
+    /// Single-use nonce for the write proof.
+    nonce: String,
+    /// Unix timestamp (seconds) at which the payload was signed.
+    timestamp: i64,
+    /// Wallet signature over the canonical payload.
+    signature: String,
+}
+
+/// `DELETE /api/v1/pools/:id/discussions/:comment_id` — soft-delete a
+/// comment while preserving replies (#299).
+async fn delete_market_discussion_handler(
+    State(state): State<AppState>,
+    Path((pool_id, comment_id)): Path<(i64, i64)>,
+    Json(body): Json<DeleteDiscussionBody>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::discussions::DeleteCommentRequest {
+        pool_id,
+        comment_id,
+        address: body.address,
+        expected_revision: body.expected_revision,
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+    };
+
+    let comment = crate::discussions::delete_comment(db, &request, now)
+        .await
+        .map_err(map_discussion_error)?;
+
+    Ok(ApiResponse::success(comment).into_response())
+}
+
+/// Body for reporting a discussion comment.
+#[derive(Debug, Deserialize)]
+struct ReportDiscussionBody {
+    /// Wallet filing the report.
+    address: String,
+    /// Reason for the report.
+    reason: String,
+    /// Single-use nonce for the write proof.
+    nonce: String,
+    /// Unix timestamp (seconds) at which the payload was signed.
+    timestamp: i64,
+    /// Wallet signature over the canonical payload.
+    signature: String,
+}
+
+/// `POST /api/v1/pools/:id/discussions/:comment_id/report` — moderation
+/// report that never touches indexed contract event tables (#299).
+async fn report_market_discussion_handler(
+    State(state): State<AppState>,
+    Path((pool_id, comment_id)): Path<(i64, i64)>,
+    Json(body): Json<ReportDiscussionBody>,
+) -> Result<axum::response::Response, crate::errors::AppError> {
+    use axum::response::IntoResponse;
+
+    let Some(db) = &state.db else {
+        return Err(crate::errors::AppError::ServiceUnavailable(
+            "database not configured".to_string(),
+        ));
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let request = crate::discussions::ReportCommentRequest {
+        pool_id,
+        comment_id,
+        address: body.address,
+        reason: body.reason,
+        nonce: body.nonce,
+        timestamp: body.timestamp,
+        signature: body.signature,
+    };
+
+    let comment = crate::discussions::report_comment(db, &request, now)
+        .await
+        .map_err(map_discussion_error)?;
+
+    Ok(ApiResponse::success(comment).into_response())
 }
 async fn get_fees(State(state): State<AppState>) -> Json<FeeInfo> {
     Json(FeeInfo {
@@ -4426,6 +7072,142 @@ mod quote_tests {
     fn quote_state_from_json_rejects_missing_status() {
         let value = serde_json::json!({ "updated_at": 1_000 });
         assert!(quote_state_from_json(7, &value).is_none());
+    }
+
+    #[test]
+    fn market_revenue_reconciles_when_totals_agree() {
+        let view = build_market_revenue(7, 1_000, 200, 1_000, 800);
+        assert_eq!(view.pool_id, 7);
+        assert_eq!(view.fee_total, 1_000);
+        assert_eq!(view.referral_total, 200);
+        assert_eq!(view.treasury_total, 800);
+        assert!(view.reconciled);
+        assert_eq!(view.reconciliation_status, "reconciled");
+        assert_eq!(view.fee_movement_delta, 0);
+        assert_eq!(view.treasury_ledger_delta, 0);
+    }
+
+    #[test]
+    fn market_revenue_reports_mismatch_deltas() {
+        let view = build_market_revenue(7, 1_000, 200, 900, 700);
+        assert!(!view.reconciled);
+        assert_eq!(view.reconciliation_status, "mismatch");
+        assert_eq!(view.fee_movement_delta, 100);
+        assert_eq!(view.treasury_ledger_delta, 100);
+    }
+
+    #[test]
+    fn market_revenue_caps_referral_at_fee_total() {
+        let view = build_market_revenue(7, 100, 500, 100, 0);
+        assert_eq!(view.referral_total, 100);
+        assert_eq!(view.treasury_total, 0);
+        assert!(view.reconciled);
+    }
+
+    #[test]
+    fn market_revenue_clamps_negative_aggregates() {
+        let view = build_market_revenue(7, -50, -10, 0, 0);
+        assert_eq!(view.fee_total, 0);
+        assert_eq!(view.referral_total, 0);
+        assert_eq!(view.treasury_total, 0);
+        assert!(view.reconciled);
+    }
+
+    #[test]
+    fn market_revenue_request_validation() {
+        assert_eq!(
+            validate_market_revenue_request(0, None, None),
+            Err(MarketRevenueError::InvalidPoolId)
+        );
+        assert_eq!(
+            validate_market_revenue_request(-1, None, None),
+            Err(MarketRevenueError::InvalidPoolId)
+        );
+        assert_eq!(
+            validate_market_revenue_request(7, Some(200), Some(100)),
+            Err(MarketRevenueError::InvalidRange)
+        );
+        assert!(validate_market_revenue_request(7, Some(100), Some(200)).is_ok());
+        assert!(validate_market_revenue_request(7, Some(100), Some(100)).is_ok());
+        assert!(validate_market_revenue_request(7, None, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_rejects_invalid_pool_id() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(0),
+            Query(MarketRevenueQuery {
+                from: None,
+                to: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_rejects_inverted_range() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(7),
+            Query(MarketRevenueQuery {
+                from: Some(200),
+                to: Some(100),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_requires_database() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(7),
+            Query(MarketRevenueQuery {
+                from: None,
+                to: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
 

@@ -16,10 +16,12 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[API_REFERENCE.md](./API_REFERENCE.md)** | Complete API reference with OpenAPI specification, authentication, rate limiting, and WebSocket subscriptions | Current |
 | **[MIGRATION_DEPLOYMENT_GUIDE.md](./MIGRATION_DEPLOYMENT_GUIDE.md)** | Database migration safety guide, lock classifications, rollback runbooks, and recovery procedures | Current |
 | **[releases/staged-deployment-checklist.md](./releases/staged-deployment-checklist.md)** | Ordered, auditable staged deployment, verification, sign-off, and rollback procedure | Current |
+| **[MAINTAINER_HANDOFF_CHECKLIST.md](./MAINTAINER_HANDOFF_CHECKLIST.md)** | Critical-component maintainer ownership transfer, access rotation, and continuity checklist | Current |
 | **[OPENAPI_CLIENT_GENERATION.md](./OPENAPI_CLIENT_GENERATION.md)** | Guide for generating client SDKs in TypeScript, Python, and Rust | Current |
 | **[SMART_CONTRACT_DEPLOYMENT_GUIDE.md](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)** | Step-by-step guide for deploying PrediFi smart contracts to Stellar testnet and mainnet | Current |
 | **[quickstart.md](./quickstart.md)** | Quick start guide for developers | Current |
 | **[ARCHITECTURE_OVERVIEW.md](./ARCHITECTURE_OVERVIEW.md)** | System architecture and component overview | Current |
+| **[ARCHITECTURE_FRESHNESS_CHECKS.md](./ARCHITECTURE_FRESHNESS_CHECKS.md)** | Automated architecture diagram freshness verification and drift handling | Current |
 | **[ERROR_HANDLING_REFERENCE.md](./ERROR_HANDLING_REFERENCE.md)** | Comprehensive error codes and troubleshooting | Current |
 | **[troubleshooting.md](./troubleshooting.md)** | Common issues and solutions | Current |
 | **[prediction-lifecycle.md](./prediction-lifecycle.md)** | Prediction market lifecycle documentation | Current |

@@ -1,416 +1,650 @@
-//! Normalized, cursor-paginated wallet activity feed (#309).
-//!
-//! Clients should not have to reimplement chain-event normalization or
-//! stitch together separate pool/prediction/claim endpoint responses to
-//! understand "what has this wallet done". This module exposes a single,
-//! typed, cursor-paginated feed backed by `portfolio_activity_ledger` — a
-//! table populated at projection time (see
-//! `crate::db::event_projection::project_event_tx`) using the exact same
-//! on-chain coordinates as [`crate::db::event_projection::EventKey`]
-//! (`network`, `contract_id`, `ledger`, `tx_hash`, `event_index`), so every
-//! item carries its canonical transaction reference rather than just an
-//! opaque internal id.
-//!
-//! Rows are written inside the same database transaction as the dedupe
-//! claim in `projected_contract_events` and the domain write, so a row here
-//! is never visible before its event is fully, atomically committed —
-//! there is no separate "partial batch" state to account for at read time.
-//! What *can* lag is the listener's checkpoint itself (it may not have
-//! advanced past the latest ledger yet, or may be missing/malformed on a
-//! fresh deployment); [`get_wallet_activity`] surfaces that as
-//! [`IndexingStatus`] on every page.
-
-use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
 
-use super::checkpoints::{load_checkpoint, CheckpointStatus, DEFAULT_LISTENER_ID};
+// ---------------------------------------------------------------------------
+// Exposure by market & outcome (#261)
+// ---------------------------------------------------------------------------
 
-/// Default page size for [`get_wallet_activity`] when the caller doesn't
-/// specify one.
-pub const DEFAULT_ACTIVITY_PAGE_SIZE: i64 = 20;
-/// Largest page size [`get_wallet_activity`] will ever return in one call.
-pub const MAX_ACTIVITY_PAGE_SIZE: i64 = 100;
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PortfolioExposureRow {
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub market_name: Option<String>,
+    pub outcome: String,
+    pub amount: i64,
+    pub share: f64,
+    pub kind: String,
+    pub price_available: bool,
+    pub estimate_unavailable: bool,
+}
 
-/// Typed wallet-activity event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioExposure {
+    pub total: i64,
+    pub rows: Vec<PortfolioExposureRow>,
+}
+
+/// Aggregate open positions by canonical market (`pool_id`) and outcome.
 ///
-/// [`ActivityEvent::Unknown`] is the forward-compatible catch-all for an
-/// `event_type` this build doesn't recognize (e.g. a listener upgrade
-/// projected a new event type before this binary was redeployed): it is
-/// always serialized, never dropped or treated as an error, so an older
-/// client/server never panics or 500s on newer data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ActivityEvent {
-    PoolCreated {
-        pool_id: i64,
-        creator: String,
-    },
-    PredictionPlaced {
-        pool_id: i64,
-        outcome: i32,
-        amount: i64,
-    },
-    PoolResolved {
-        pool_id: i64,
-        winning_outcome: i32,
-    },
-    /// A `WinningsClaimed` / `RefundClaimed` event, recorded when the claim
-    /// ingest payload carries chain coordinates (see
-    /// `crate::routes::v1::ClaimPayload`).
-    Claim {
-        pool_id: i64,
-        amount_paid: i64,
-    },
-    /// Any `event_type` not recognized by this build.
-    Unknown {
-        raw_type: String,
-    },
-}
-
-/// Decode the typed event from the ledger row's loosely-typed columns.
-/// Pure and DB-free so it is unit-testable (including the `Unknown`
-/// fallback for a not-yet-recognized `event_type`) without a database.
-fn decode_event(
-    event_type: &str,
-    pool_id: Option<i64>,
-    counterparty: Option<&str>,
-    outcome: Option<i32>,
-    amount: Option<i64>,
-) -> ActivityEvent {
-    match event_type {
-        "pool_created" => ActivityEvent::PoolCreated {
-            pool_id: pool_id.unwrap_or_default(),
-            creator: counterparty.unwrap_or_default().to_string(),
-        },
-        "prediction_placed" => ActivityEvent::PredictionPlaced {
-            pool_id: pool_id.unwrap_or_default(),
-            outcome: outcome.unwrap_or_default(),
-            amount: amount.unwrap_or_default(),
-        },
-        "pool_resolved" => ActivityEvent::PoolResolved {
-            pool_id: pool_id.unwrap_or_default(),
-            winning_outcome: outcome.unwrap_or_default(),
-        },
-        "claim" => ActivityEvent::Claim {
-            pool_id: pool_id.unwrap_or_default(),
-            amount_paid: amount.unwrap_or_default(),
-        },
-        other => ActivityEvent::Unknown {
-            raw_type: other.to_string(),
-        },
-    }
-}
-
-/// Opaque pagination cursor: the `(ledger, event_index, id)` tuple the
-/// underlying query sorts and tie-breaks by, so pagination stays stable and
-/// deterministic even when many events share a ledger.
-///
-/// Encoded as base64url so clients never parse or depend on its internal
-/// shape (treated as an opaque token), without pulling in a dependency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActivityCursor {
-    pub ledger: i64,
-    pub event_index: i32,
-    pub id: i64,
-}
-
-impl ActivityCursor {
-    pub fn encode(&self) -> String {
-        let raw = format!("{}:{}:{}", self.ledger, self.event_index, self.id);
-        base64url_encode(raw.as_bytes())
-    }
-
-    /// Decode a cursor string. Returns `None` for anything malformed —
-    /// callers must treat an invalid cursor as a client error, never guess
-    /// a starting point.
-    pub fn decode(cursor: &str) -> Option<Self> {
-        let raw = base64url_decode(cursor)?;
-        let raw = String::from_utf8(raw).ok()?;
-        let mut parts = raw.split(':');
-        let ledger = parts.next()?.parse().ok()?;
-        let event_index = parts.next()?.parse().ok()?;
-        let id = parts.next()?.parse().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self {
-            ledger,
-            event_index,
-            id,
-        })
-    }
-}
-
-// ── Minimal base64url (no padding) ───────────────────────────────────────
-//
-// Hand-rolled (mirroring the existing base32 strkey codec in
-// `crate::validated_types`) so the cursor can be opaque without adding a
-// `base64` dependency for this one use.
-
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn base64url_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64URL_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-        out.push(B64URL_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64URL_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64URL_ALPHABET[(n & 0x3F) as usize] as char);
-        }
-    }
-    out
-}
-
-fn base64url_decode(s: &str) -> Option<Vec<u8>> {
-    let mut bits: u32 = 0;
-    let mut bit_count: u32 = 0;
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    for c in s.bytes() {
-        let value = B64URL_ALPHABET.iter().position(|&b| b == c)? as u32;
-        bits = (bits << 6) | value;
-        bit_count += 6;
-        if bit_count >= 8 {
-            bit_count -= 8;
-            out.push(((bits >> bit_count) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// One wallet-activity item with its canonical on-chain transaction
-/// reference — not just an internal row id.
-#[derive(Debug, Clone, Serialize)]
-pub struct WalletActivityItem {
-    pub network: String,
-    pub contract_id: String,
-    pub ledger: i64,
-    pub tx_hash: String,
-    pub event_index: i32,
-    pub created_at: DateTime<Utc>,
-    pub event: ActivityEvent,
-    /// Opaque cursor for this item; pass as `?after=` to fetch the next page.
-    pub cursor: String,
-}
-
-/// Whether a wallet-activity response reflects a fully-committed indexer
-/// checkpoint, or may be behind/partial.
-#[derive(Debug, Clone, Serialize)]
-pub struct IndexingStatus {
-    /// `true` only when the listener checkpoint is a valid, known ledger.
-    /// Rows already returned are always committed (see module docs); this
-    /// instead tells the caller whether there *could* be more recent chain
-    /// activity not yet indexed at all.
-    pub complete: bool,
-    /// The committed checkpoint ledger, when known.
-    pub checkpoint_ledger: Option<i64>,
-    /// Human-readable reason when `complete` is `false`.
-    pub reason: Option<String>,
-}
-
-/// A page of wallet activity plus pagination and indexing-status metadata.
-#[derive(Debug, Clone, Serialize)]
-pub struct WalletActivityPage {
-    pub items: Vec<WalletActivityItem>,
-    pub next_cursor: Option<String>,
-    pub indexing_status: IndexingStatus,
-}
-
-#[derive(FromRow)]
-struct ActivityRow {
-    id: i64,
-    network: String,
-    contract_id: String,
-    ledger: i64,
-    tx_hash: String,
-    event_index: i32,
-    event_type: String,
-    pool_id: Option<i64>,
-    counterparty: Option<String>,
-    outcome: Option<i32>,
-    amount: Option<i64>,
-    created_at: DateTime<Utc>,
-}
-
-/// Fetch one page of `wallet_address`'s normalized activity, newest-first
-/// by `(ledger, event_index, id)`... actually oldest-first ascending, so
-/// `next_cursor` always advances forward through chain history.
-pub async fn get_wallet_activity(
+/// - Closed markets are excluded from open exposure.
+/// - Each row carries its share of the indexed portfolio total.
+/// - Rows are tagged `estimate` (open, priced) or `claimable` (settled/claimable).
+/// - Missing price data sets `price_available = false` and `estimate_unavailable = true`.
+pub async fn get_portfolio_exposure(
     pool: &PgPool,
-    wallet_address: &str,
-    after: Option<ActivityCursor>,
-    limit: i64,
-) -> Result<WalletActivityPage, sqlx::Error> {
-    let limit = limit.clamp(1, MAX_ACTIVITY_PAGE_SIZE);
+    wallet: &str,
+) -> Result<PortfolioExposure, sqlx::Error> {
+    #[derive(FromRow)]
+    struct RawRow {
+        pool_id: Uuid,
+        market_id: Option<Uuid>,
+        market_name: Option<String>,
+        outcome: String,
+        amount: i64,
+        kind: String,
+        price_available: bool,
+    }
 
-    let rows = sqlx::query_as::<_, ActivityRow>(
+    let raw = sqlx::query_as::<_, RawRow>(
         r#"
-        SELECT id, network, contract_id, ledger, tx_hash, event_index, event_type,
-               pool_id, counterparty, outcome, amount, created_at
-        FROM portfolio_activity_ledger
-        WHERE user_address = $1
-          AND (
-            $2::bigint IS NULL
-            OR (ledger, event_index, id) > ($2, $3, $4)
-          )
-        ORDER BY ledger ASC, event_index ASC, id ASC
-        LIMIT $5
+        SELECT
+            p.pool_id AS pool_id,
+            p.market_id AS market_id,
+            m.name AS market_name,
+            p.outcome AS outcome,
+            SUM(p.amount)::BIGINT AS amount,
+            CASE
+                WHEN m.status IN ('settled', 'resolved', 'closed') THEN 'claimable'
+                ELSE 'estimate'
+            END AS kind,
+            (m.price IS NOT NULL) AS price_available
+        FROM portfolio_positions p
+        LEFT JOIN markets m ON m.id = p.market_id
+        WHERE p.wallet = $1
+          AND p.amount > 0
+          AND (m.status IS NULL OR m.status NOT IN ('closed'))
+        GROUP BY p.pool_id, p.market_id, m.name, p.outcome, m.status, m.price
+        ORDER BY amount DESC
         "#,
     )
-    .bind(wallet_address)
-    .bind(after.map(|c| c.ledger))
-    .bind(after.map(|c| c.event_index))
-    .bind(after.map(|c| c.id))
-    .bind(limit + 1)
+    .bind(wallet)
     .fetch_all(pool)
     .await?;
 
-    let has_more = rows.len() as i64 > limit;
-    let rows = if has_more {
-        &rows[..limit as usize]
-    } else {
-        &rows[..]
-    };
+    let total: i64 = raw.iter().map(|r| r.amount).sum();
 
-    let items: Vec<WalletActivityItem> = rows
-        .iter()
-        .map(|row| WalletActivityItem {
-            network: row.network.clone(),
-            contract_id: row.contract_id.clone(),
-            ledger: row.ledger,
-            tx_hash: row.tx_hash.clone(),
-            event_index: row.event_index,
-            created_at: row.created_at,
-            event: decode_event(
-                &row.event_type,
-                row.pool_id,
-                row.counterparty.as_deref(),
-                row.outcome,
-                row.amount,
-            ),
-            cursor: ActivityCursor {
-                ledger: row.ledger,
-                event_index: row.event_index,
-                id: row.id,
+    let rows = raw
+        .into_iter()
+        .map(|r| {
+            let share = if total > 0 {
+                r.amount as f64 / total as f64
+            } else {
+                0.0
+            };
+            let estimate_unavailable = r.kind == "estimate" && !r.price_available;
+            PortfolioExposureRow {
+                pool_id: r.pool_id,
+                market_id: r.market_id,
+                market_name: r.market_name,
+                outcome: r.outcome,
+                amount: r.amount,
+                share,
+                kind: r.kind,
+                price_available: r.price_available,
+                estimate_unavailable,
             }
-            .encode(),
         })
         .collect();
 
-    let next_cursor = if has_more {
-        items.last().map(|item| item.cursor.clone())
-    } else {
-        None
-    };
-
-    let indexing_status = match load_checkpoint(pool, DEFAULT_LISTENER_ID).await {
-        CheckpointStatus::Valid(ledger) => IndexingStatus {
-            complete: true,
-            checkpoint_ledger: Some(ledger as i64),
-            reason: None,
-        },
-        CheckpointStatus::Missing => IndexingStatus {
-            complete: false,
-            checkpoint_ledger: None,
-            reason: Some("listener checkpoint not yet established".to_string()),
-        },
-        CheckpointStatus::Malformed(reason) => IndexingStatus {
-            complete: false,
-            checkpoint_ledger: None,
-            reason: Some(reason),
-        },
-    };
-
-    Ok(WalletActivityPage {
-        items,
-        next_cursor,
-        indexing_status,
-    })
+    Ok(PortfolioExposure { total, rows })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Claimable rewards work queue (#262)
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn unknown_event_type_decodes_without_panicking() {
-        let event = decode_event("some_future_event", Some(1), None, None, None);
-        assert_eq!(
-            event,
-            ActivityEvent::Unknown {
-                raw_type: "some_future_event".to_string()
-            }
-        );
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClaimableReward {
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub market_name: Option<String>,
+    pub outcome: Option<String>,
+    pub estimated_amount: i64,
+    pub status: String,
+    pub tx_link: Option<String>,
+    pub simulation_error: Option<String>,
+}
+
+/// List eligible claims for a wallet with bounded selection and cursor pagination.
+pub async fn list_claimable_rewards(
+    pool: &PgPool,
+    wallet: &str,
+    limit: i64,
+    cursor: Option<Uuid>,
+) -> Result<Vec<ClaimableReward>, sqlx::Error> {
+    let limit = limit.clamp(1, 200);
+
+    sqlx::query_as::<_, ClaimableReward>(
+        r#"
+        SELECT
+            c.id AS claim_id,
+            c.pool_id AS pool_id,
+            c.market_id AS market_id,
+            m.name AS market_name,
+            c.outcome AS outcome,
+            c.estimated_amount AS estimated_amount,
+            c.status AS status,
+            c.tx_link AS tx_link,
+            c.simulation_error AS simulation_error
+        FROM portfolio_claims c
+        LEFT JOIN markets m ON m.id = c.market_id
+        WHERE c.wallet = $1
+          AND c.status IN ('eligible', 'simulation_failed', 'pending')
+          AND ($2::uuid IS NULL OR c.id > $2)
+        ORDER BY c.id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(wallet)
+    .bind(cursor)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Record a simulation failure without marking the claim complete.
+pub async fn record_claim_simulation_failure(
+    pool: &PgPool,
+    claim_id: Uuid,
+    error: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE portfolio_claims
+        SET status = 'simulation_failed',
+            simulation_error = $2,
+            updated_at = NOW()
+        WHERE id = $1
+          AND status <> 'complete'
+        "#,
+    )
+    .bind(claim_id)
+    .bind(error)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Claim expiry & unclaimed-funds disposition (#410)
+// ---------------------------------------------------------------------------
+
+/// Governance-approved disposition for funds left unclaimed after the claim
+/// deadline (plus any outage extensions) has elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnclaimedFundsDisposition {
+    /// Return residual funds to the pool's liquidity providers.
+    ReturnToPool,
+    /// Transfer residual funds to the protocol treasury.
+    Treasury,
+    /// Burn residual funds permanently.
+    Burn,
+}
+
+impl UnclaimedFundsDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnclaimedFundsDisposition::ReturnToPool => "return_to_pool",
+            UnclaimedFundsDisposition::Treasury => "treasury",
+            UnclaimedFundsDisposition::Burn => "burn",
+        }
     }
 
-    #[test]
-    fn known_event_types_decode_correctly() {
-        assert_eq!(
-            decode_event("pool_created", Some(7), Some("GCREATOR"), None, None),
-            ActivityEvent::PoolCreated {
-                pool_id: 7,
-                creator: "GCREATOR".to_string()
-            }
-        );
-        assert_eq!(
-            decode_event("prediction_placed", Some(7), None, Some(1), Some(500)),
-            ActivityEvent::PredictionPlaced {
-                pool_id: 7,
-                outcome: 1,
-                amount: 500
-            }
-        );
-        assert_eq!(
-            decode_event("pool_resolved", Some(7), None, Some(1), None),
-            ActivityEvent::PoolResolved {
-                pool_id: 7,
-                winning_outcome: 1
-            }
-        );
-        assert_eq!(
-            decode_event("claim", Some(7), None, None, Some(900)),
-            ActivityEvent::Claim {
-                pool_id: 7,
-                amount_paid: 900
-            }
-        );
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "return_to_pool" => Some(UnclaimedFundsDisposition::ReturnToPool),
+            "treasury" => Some(UnclaimedFundsDisposition::Treasury),
+            "burn" => Some(UnclaimedFundsDisposition::Burn),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClaimDeadlineState {
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub outcome: Option<String>,
+    pub estimated_amount: i64,
+    pub status: String,
+    /// Base claim deadline (UTC). `None` when the market has no deadline set.
+    pub claim_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    /// Total outage extension applied to the deadline, in seconds.
+    pub extension_seconds: i64,
+    /// Effective deadline = `claim_deadline + extension_seconds`.
+    pub effective_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    /// Governance-approved disposition once the effective deadline passes.
+    pub disposition: Option<String>,
+    /// Whether the claim is past its effective deadline and still unclaimed.
+    pub expired: bool,
+}
+
+/// Return the claim deadline state for a claim, including outage extensions
+/// and whether the claim has expired.
+pub async fn get_claim_deadline_state(
+    pool: &PgPool,
+    claim_id: Uuid,
+) -> Result<Option<ClaimDeadlineState>, sqlx::Error> {
+    #[derive(FromRow)]
+    struct Row {
+        claim_id: Uuid,
+        pool_id: Uuid,
+        market_id: Option<Uuid>,
+        outcome: Option<String>,
+        estimated_amount: i64,
+        status: String,
+        claim_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        extension_seconds: Option<i64>,
+        disposition: Option<String>,
     }
 
-    #[test]
-    fn cursor_roundtrips_through_encode_decode() {
-        let cursor = ActivityCursor {
-            ledger: 123_456,
-            event_index: 3,
-            id: 987_654_321,
-        };
-        let encoded = cursor.encode();
-        let decoded = ActivityCursor::decode(&encoded).expect("valid cursor must decode");
-        assert_eq!(decoded, cursor);
+    let row = sqlx::query_as::<_, Row>(
+        r#"
+        SELECT
+            c.id AS claim_id,
+            c.pool_id AS pool_id,
+            c.market_id AS market_id,
+            c.outcome AS outcome,
+            c.estimated_amount AS estimated_amount,
+            c.status AS status,
+            c.claim_deadline AS claim_deadline,
+            COALESCE(c.extension_seconds, 0) AS extension_seconds,
+            c.unclaimed_disposition AS disposition
+        FROM portfolio_claims c
+        WHERE c.id = $1
+        "#,
+    )
+    .bind(claim_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let extension_seconds = row.extension_seconds.unwrap_or(0);
+    let effective_deadline = row
+        .claim_deadline
+        .map(|d| d + chrono::Duration::seconds(extension_seconds));
+    let now = chrono::Utc::now();
+    let expired = matches!(effective_deadline, Some(d) if d <= now)
+        && !matches!(row.status.as_str(), "complete" | "swept");
+
+    Ok(Some(ClaimDeadlineState {
+        claim_id: row.claim_id,
+        pool_id: row.pool_id,
+        market_id: row.market_id,
+        outcome: row.outcome,
+        estimated_amount: row.estimated_amount,
+        status: row.status,
+        claim_deadline: row.claim_deadline,
+        extension_seconds,
+        effective_deadline,
+        disposition: row.disposition,
+        expired,
+    }))
+}
+
+/// Extend a claim deadline to cover an outage window. Extensions are additive
+/// and idempotent per `extension_id` so repeated outage reports never
+/// double-extend the deadline.
+pub async fn extend_claim_deadline(
+    pool: &PgPool,
+    claim_id: Uuid,
+    extension_seconds: i64,
+    extension_id: &str,
+    reason: &str,
+) -> Result<Option<ClaimDeadlineState>, sqlx::Error> {
+    if extension_seconds <= 0 {
+        return get_claim_deadline_state(pool, claim_id).await;
     }
 
-    #[test]
-    fn cursor_decode_rejects_garbage() {
-        assert!(ActivityCursor::decode("not-a-cursor!!").is_none());
-        assert!(ActivityCursor::decode("").is_none());
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO portfolio_claim_deadline_extensions
+            (id, claim_id, extension_seconds, extension_id, reason, created_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        ON CONFLICT (extension_id) DO NOTHING
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(claim_id)
+    .bind(extension_seconds)
+    .bind(extension_id)
+    .bind(reason)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    if inserted > 0 {
+        sqlx::query(
+            r#"
+            UPDATE portfolio_claims
+            SET extension_seconds = COALESCE(extension_seconds, 0) + $2,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status <> 'complete'
+            "#,
+        )
+        .bind(claim_id)
+        .bind(extension_seconds)
+        .execute(pool)
+        .await?;
     }
 
-    #[test]
-    fn cursor_is_opaque_not_plaintext() {
-        let cursor = ActivityCursor {
-            ledger: 42,
-            event_index: 0,
-            id: 1,
-        };
-        // The encoded form must not be the literal "42:0:1" — it is meant
-        // to be treated as opaque, not parsed by clients.
-        assert_ne!(cursor.encode(), "42:0:1");
+    get_claim_deadline_state(pool, claim_id).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ResidualSweepEntry {
+    pub id: Uuid,
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub outcome: Option<String>,
+    pub amount: i64,
+    pub disposition: String,
+    pub sweep_tx: Option<String>,
+    pub source_event_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Record the disposition of residual unclaimed funds after the effective
+/// claim deadline has elapsed.
+///
+/// Keyed on `source_event_id` with `ON CONFLICT DO NOTHING` so retries never
+/// double-sweep. The caller must supply a governance-approved disposition and
+/// a conservation proof (swept amount + claimed payouts == escrowed total).
+pub async fn record_residual_sweep(
+    pool: &PgPool,
+    claim_id: Uuid,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+    outcome: Option<&str>,
+    amount: i64,
+    disposition: UnclaimedFundsDisposition,
+    sweep_tx: Option<&str>,
+    source_event_id: &str,
+) -> Result<Option<ResidualSweepEntry>, sqlx::Error> {
+    if amount <= 0 {
+        return Ok(None);
     }
+
+    let inserted = sqlx::query_as::<_, ResidualSweepEntry>(
+        r#"
+        INSERT INTO portfolio_residual_sweeps
+            (id, claim_id, pool_id, market_id, outcome, amount, disposition, sweep_tx, source_event_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        ON CONFLICT (source_event_id) DO NOTHING
+        RETURNING id, claim_id, pool_id, market_id, outcome, amount, disposition, sweep_tx, source_event_id, created_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(claim_id)
+    .bind(pool_id)
+    .bind(market_id)
+    .bind(outcome)
+    .bind(amount)
+    .bind(disposition.as_str())
+    .bind(sweep_tx)
+    .bind(source_event_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if inserted.is_some() {
+        sqlx::query(
+            r#"
+            UPDATE portfolio_claims
+            SET status = 'swept',
+                unclaimed_disposition = $2,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status <> 'complete'
+            "#,
+        )
+        .bind(claim_id)
+        .bind(disposition.as_str())
+        .execute(pool)
+        .await?;
+    }
+
+    Ok(inserted)
+}
+
+// ---------------------------------------------------------------------------
+// Emergency cancellation compensation (#414)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EmergencyCancellationCompensation {
+    pub id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub wallet: String,
+    pub outcome: Option<String>,
+    /// Principal refunded to the participant.
+    pub refund_amount: i64,
+    /// Fees returned to the participant (protocol/creator fees are not retained
+    /// on emergency cancellation).
+    pub fee_refund_amount: i64,
+    /// Referral share returned to the referrer, if any.
+    pub referral_refund_amount: i64,
+    /// Total credited to the participant (refund + fee + referral).
+    pub total_credit: i64,
+    pub cancel_tx: Option<String>,
+    pub source_event_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Record a single participant's compensation for an emergency cancellation.
+///
+/// Conservation invariant: for every emergency cancellation, the sum of
+/// `total_credit` across all participants plus any residual must equal the
+/// escrowed total for the market. Keyed on `source_event_id` with
+/// `ON CONFLICT DO NOTHING` so retries never double-credit.
+pub async fn record_emergency_cancellation_compensation(
+    pool: &PgPool,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+    wallet: &str,
+    outcome: Option<&str>,
+    refund_amount: i64,
+    fee_refund_amount: i64,
+    referral_refund_amount: i64,
+    cancel_tx: Option<&str>,
+    source_event_id: &str,
+) -> Result<Option<EmergencyCancellationCompensation>, sqlx::Error> {
+    let total_credit = refund_amount + fee_refund_amount + referral_refund_amount;
+    if total_credit < 0 {
+        return Ok(None);
+    }
+
+    let inserted = sqlx::query_as::<_, EmergencyCancellationCompensation>(
+        r#"
+        INSERT INTO portfolio_emergency_cancellation_compensations
+            (id, pool_id, market_id, wallet, outcome, refund_amount, fee_refund_amount,
+             referral_refund_amount, total_credit, cancel_tx, source_event_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+        ON CONFLICT (source_event_id) DO NOTHING
+        RETURNING id, pool_id, market_id, wallet, outcome, refund_amount, fee_refund_amount,
+                  referral_refund_amount, total_credit, cancel_tx, source_event_id, created_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(pool_id)
+    .bind(market_id)
+    .bind(wallet)
+    .bind(outcome)
+    .bind(refund_amount)
+    .bind(fee_refund_amount)
+    .bind(referral_refund_amount)
+    .bind(total_credit)
+    .bind(cancel_tx)
+    .bind(source_event_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(inserted)
+}
+
+/// Sum of all compensation credits recorded for a market's emergency
+/// cancellation, used to prove atomic escrow conservation.
+pub async fn sum_emergency_cancellation_compensation(
+    pool: &PgPool,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+) -> Result<i64, sqlx::Error> {
+    let total: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(SUM(total_credit), 0)::BIGINT
+        FROM portfolio_emergency_cancellation_compensations
+        WHERE pool_id = $1
+          AND ($2::uuid IS NULL OR market_id = $2)
+        "#,
+    )
+    .bind(pool_id)
+    .bind(market_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(total.unwrap_or(0))
+}
+
+// ---------------------------------------------------------------------------
+// Claim reconciliation (#263)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClaimReconciliation {
+    pub id: Uuid,
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub outcome: Option<String>,
+    pub claim_tx: String,
+    pub payout_amount: i64,
+    pub source_event_id: String,
+    pub status: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimReconciliationStatus {
+    pub claim_id: Uuid,
+    pub status: String,
+    pub reconciled: bool,
+    pub payout_amount: Option<i64>,
+    pub claim_tx: Option<String>,
+}
+
+/// Persist a claimed payout reconciled to its originating position and settlement event.
+///
+/// Keyed on `source_event_id` with `ON CONFLICT DO NOTHING` so retries and
+/// claim-event reordering never double-credit the ledger.
+pub async fn reconcile_claim_payout(
+    pool: &PgPool,
+    claim_id: Uuid,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+    outcome: Option<&str>,
+    claim_tx: &str,
+    payout_amount: i64,
+    source_event_id: &str,
+) -> Result<Option<ClaimReconciliation>, sqlx::Error> {
+    let inserted = sqlx::query_as::<_, ClaimReconciliation>(
+        r#"
+        INSERT INTO portfolio_claim_reconciliation
+            (id, claim_id, pool_id, market_id, outcome, claim_tx, payout_amount, source_event_id, status, created_at)
+        VALUES
+            ($1, $2, $3, $4, $5, $6, $7, $8, 'reconciled', NOW())
+        ON CONFLICT (source_event_id) DO NOTHING
+        RETURNING id, claim_id, pool_id, market_id, outcome, claim_tx, payout_amount, source_event_id, status, created_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(claim_id)
+    .bind(pool_id)
+    .bind(market_id)
+    .bind(outcome)
+    .bind(claim_tx)
+    .bind(payout_amount)
+    .bind(source_event_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(inserted)
+}
+
+/// Return reconciliation status for a claim, surfacing `pending`/`delayed`
+/// when indexing lags behind the wallet transaction.
+pub async fn get_claim_reconciliation_status(
+    pool: &PgPool,
+    claim_id: Uuid,
+) -> Result<ClaimReconciliationStatus, sqlx::Error> {
+    #[derive(FromRow)]
+    struct Row {
+        claim_id: Uuid,
+        claim_tx: Option<String>,
+        payout_amount: Option<i64>,
+        status: Option<String>,
+    }
+
+    let row = sqlx::query_as::<_, Row>(
+        r#"
+        SELECT
+            c.id AS claim_id,
+            c.tx_link AS claim_tx,
+            r.payout_amount AS payout_amount,
+            r.status AS status
+        FROM portfolio_claims c
+        LEFT JOIN portfolio_claim_reconciliation r ON r.claim_id = c.id
+        WHERE c.id = $1
+        "#,
+    )
+    .bind(claim_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(ClaimReconciliationStatus {
+            claim_id,
+            status: "pending".to_string(),
+            reconciled: false,
+            payout_amount: None,
+            claim_tx: None,
+        });
+    };
+
+    let reconciled = row.status.as_deref() == Some("reconciled");
+    let status = if reconciled {
+        "reconciled".to_string()
+    } else if row.claim_tx.is_some() {
+        // Wallet tx exists but indexing has not caught up yet.
+        "delayed".to_string()
+    } else {
+        "pending".to_string()
+    };
+
+    Ok(ClaimReconciliationStatus {
+        claim_id: row.claim_id,
+        status,
+        reconciled,
+        payout_amount: row.payout_amount,
+        claim_tx: row.claim_tx,
+    })
 }

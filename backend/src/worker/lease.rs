@@ -356,6 +356,32 @@ impl JobStore {
         Ok(Some(job))
     }
 
+    /// Release every lease held by `worker_id` during graceful shutdown (#420).
+    ///
+    /// Running jobs go back to `pending`, immediately claimable by another
+    /// worker. The attempt that was interrupted is not counted against
+    /// `max_attempts`, and the fencing token is left untouched so a straggling
+    /// handler from this worker is still fenced out by the next claim.
+    /// Returns the number of jobs released.
+    pub async fn release_leases(&self, worker_id: &str) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE background_jobs
+            SET status = 'pending',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                attempts = GREATEST(attempts - 1, 0),
+                available_at = NOW(),
+                updated_at = NOW()
+            WHERE lease_owner = $1 AND status = 'running'
+            "#,
+        )
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Extend the lease (heartbeat).
     pub async fn extend(&self, job: &LeasedJob) -> Result<(), LeaseError> {
         let result = sqlx::query(

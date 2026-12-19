@@ -80,12 +80,77 @@ pub struct DeprecatedRoute {
 
 /// Every public API version. Add new versions here; never delete an entry
 /// until its sunset date has passed and the routes are removed.
+///
+/// Compatibility guarantees for `v1` (additive-only within the version):
+///
+/// * `GET /api/v1/capabilities` is the machine-readable contract capability
+///   registry (#416). Its response shape is additive-only: new optional
+///   fields and new entries in `features`/`limits` may be added, but existing
+///   keys keep their meaning and type.
+/// * Outcome identity is exposed as a stable semantic `outcome_id` (#409).
+///   Positional indexes remain accepted for backward compatibility but are
+///   never the canonical identifier; `outcome_id` is always present on
+///   outcome-bearing payloads.
+/// * Claim deadlines and unclaimed-funds disposition (#410) are exposed as
+///   optional, additive fields (`claim_deadline`, `unclaimed_disposition`).
+///   Clients that ignore them keep working; the deadline is enforced
+///   server-side.
+/// * Emergency-cancellation compensation (#414) is exposed as an additive
+///   `compensation` object on cancellation responses and events. Refund, fee
+///   and referral breakdowns are additive fields within that object.
 pub const API_VERSIONS: &[ApiVersion] = &[ApiVersion {
     name: "v1",
     deprecated_at: None,
     sunset_at: None,
     successor: None,
 }];
+
+/// Capability registry endpoint exposed by the current API version (#416).
+pub const CAPABILITIES_PATH: &str = "/api/v1/capabilities";
+
+/// Additive fields introduced under `v1` and the guarantees that apply to
+/// them. Served as part of the capability registry so integrations can
+/// discover them at runtime.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct VersionedField {
+    /// Dotted field path, e.g. `outcome.outcome_id`.
+    pub field: &'static str,
+    /// Issue that introduced the field.
+    pub introduced_by: &'static str,
+    /// Whether the field is required on its payload.
+    pub required: bool,
+    /// Compatibility guarantee for the field.
+    pub guarantee: &'static str,
+}
+
+/// Additive fields registered for `v1`.
+pub const V1_ADDITIVE_FIELDS: &[VersionedField] = &[
+    VersionedField {
+        field: "outcome.outcome_id",
+        introduced_by: "#409",
+        required: true,
+        guarantee: "stable semantic identifier; positional indexes are deprecated as identity",
+    },
+    VersionedField {
+        field: "market.claim_deadline",
+        introduced_by: "#410",
+        required: false,
+        guarantee: "additive; enforced server-side, safe to ignore by older clients",
+    },
+    VersionedField {
+        field: "market.unclaimed_disposition",
+        introduced_by: "#410",
+        required: false,
+        guarantee: "additive; governance-decided residual-fund treatment",
+    },
+    VersionedField {
+        field: "cancellation.compensation",
+        introduced_by: "#414",
+        required: false,
+        guarantee: "additive; atomic escrow conservation across refund, fee and referral",
+    },
+];
+=======
 
 /// Deprecated operations. Each entry must give at least
 /// [`MIN_ROUTE_DEPRECATION_WINDOW_DAYS`] of notice before `sunset_at`.
@@ -276,6 +341,10 @@ pub struct VersionsDocument {
     pub versions: Vec<VersionInfo>,
     pub deprecated_routes: Vec<DeprecatedRouteInfo>,
     pub policy: &'static str,
+    /// Additive fields registered for the current version (#409/#410/#414).
+    pub additive_fields: Vec<VersionedField>,
+    /// Path of the capability registry endpoint (#416).
+    pub capabilities: &'static str,
 }
 
 pub fn versions_document() -> VersionsDocument {
@@ -303,6 +372,8 @@ pub fn versions_document() -> VersionsDocument {
             })
             .collect(),
         policy: POLICY_URL,
+        additive_fields: V1_ADDITIVE_FIELDS.to_vec(),
+        capabilities: CAPABILITIES_PATH,
     }
 }
 
@@ -316,4 +387,46 @@ pub fn with_api_policies(router: axum::Router) -> axum::Router {
         .layer(axum::middleware::from_fn(
             crate::response::error_envelope_layer,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_is_active_and_has_no_sunset() {
+        let v = find_version("v1").expect("v1 registered");
+        assert_eq!(v.status(0), LifecycleStatus::Active);
+        assert!(v.sunset_at.is_none());
+    }
+
+    #[test]
+    fn capabilities_path_is_versioned_under_v1() {
+        assert_eq!(version_segment(CAPABILITIES_PATH), Some("v1"));
+    }
+
+    #[test]
+    fn additive_fields_are_registered_and_required_flags_are_explicit() {
+        let fields: Vec<&str> = V1_ADDITIVE_FIELDS.iter().map(|f| f.field).collect();
+        assert!(fields.contains(&"outcome.outcome_id"));
+        assert!(fields.contains(&"market.claim_deadline"));
+        assert!(fields.contains(&"cancellation.compensation"));
+        let outcome = V1_ADDITIVE_FIELDS
+            .iter()
+            .find(|f| f.field == "outcome.outcome_id")
+            .unwrap();
+        assert!(outcome.required);
+        for f in V1_ADDITIVE_FIELDS {
+            assert!(!f.guarantee.is_empty());
+            assert!(f.introduced_by.starts_with('#'));
+        }
+    }
+
+    #[test]
+    fn versions_document_exposes_capabilities_and_additive_fields() {
+        let doc = versions_document();
+        assert_eq!(doc.capabilities, CAPABILITIES_PATH);
+        assert!(!doc.additive_fields.is_empty());
+        assert_eq!(doc.versions.len(), API_VERSIONS.len());
+    }
 }

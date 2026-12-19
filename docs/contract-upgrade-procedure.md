@@ -53,21 +53,32 @@ entry (absent means `None`). After upgrading the Wasm, the existing admin can ca
 `transfer_admin` will create a nomination; the nominee must call
 `accept_admin_role` before authority moves.
 
-## 2. Delay and attestation
+## 2. Delay and attestation (code-hash approval, #417)
 
-**There is no timelock and no attestation on contract upgrades.** A single
-`upgrade_contract` transaction signed by an `Admin` takes effect immediately in
-that transaction. No second signer, approval window or on-chain attestation of
-the new Wasm is checked by the contract.
+Upgrades are a reviewed, two-step flow:
 
-Compensating controls (operational, not enforced on-chain):
+1. `propose_upgrade(admin, new_wasm_hash, rationale)` — records the Wasm hash
+   and a 1–256 byte rationale, emits `upgrade_proposed`
+   (`admin, new_wasm_hash, rationale, executable_after, expires_at`). A new
+   proposal replaces any pending one. Inspect it with `get_pending_upgrade()`.
+2. `upgrade_contract(admin, new_wasm_hash)` — succeeds only if the hash equals
+   the proposed hash, at least `UPGRADE_TIMELOCK_SECONDS` (24 h) have passed
+   and the proposal is younger than `UPGRADE_PROPOSAL_TTL_SECONDS` (7 d).
+   Errors: `UpgradeNotProposed` (250), `UpgradeTimelockActive` (251),
+   `UpgradeProposalExpired` (252), `UpgradeHashMismatch` (253). Completion emits
+   `upgrade` and `contract_upgraded`.
 
-- Use a multisig / threshold account as the `Admin`.
-- Announce the Wasm hash and audit/diff to users before executing.
-- Optionally `pause` the contract first (see §4) so no user funds move mid-upgrade.
+`cancel_upgrade(admin)` withdraws the pending proposal at any time before
+execution (emits `upgrade_cancelled`); an expired proposal can only be
+cancelled or replaced. `InvalidUpgradeRationale` (254) rejects empty or
+over-long rationales.
 
-Only *protocol fee changes* are timelocked (`FEE_CHANGE_TIMELOCK_SECONDS`, via
-`set_fee_bps` → `apply_fee_bps`); this delay does **not** apply to upgrades.
+**Key custody:** the `Admin` role is the only authority for propose, cancel and
+execute. It must be a multisig/threshold account whose signers are held by
+separate people on hardware keys; publish the hash and rationale for review
+during the 24 h delay. Rotate via the two-step admin handoff (§1).
+
+Fee changes keep their own timelock (`FEE_CHANGE_TIMELOCK_SECONDS`).
 
 ## 3. Inspecting an upgrade
 
@@ -96,8 +107,9 @@ After upgrading:
 
 ## 4. Procedure
 
-1. `pause(admin)` — blocks state-changing user operations while the upgrade runs.
-2. `upgrade_contract(admin, new_wasm_hash)` — swaps the Wasm and bumps the version.
+1. `propose_upgrade(admin, new_wasm_hash, rationale)`, then wait out the 24 h review delay.
+2. `pause(admin)` — blocks state-changing user operations while the upgrade runs.
+3. `upgrade_contract(admin, new_wasm_hash)` — swaps the Wasm and bumps the version.
 3. `migrate_state(admin)` — run any post-upgrade migration (a no-op unless the
    release notes say otherwise; not callable while paused, so `unpause` first if
    the migration requires it, or run migrations that do not require the pause flag).

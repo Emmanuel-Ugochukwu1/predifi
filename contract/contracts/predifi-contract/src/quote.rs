@@ -368,3 +368,157 @@ mod tests {
         assert!(large.price_impact_bps >= small.price_impact_bps);
     }
 }
+
+//! # Settlement Quote View (issue #411)
+//!
+//! Read-only, deterministic estimate of what a claim would pay out.  The view
+//! delegates to the shared settlement computation in [`crate::payouts`] so the
+//! fee, rounding, and eligibility semantics are identical to the ones used by
+//! the state-mutating claim path.  Off-chain callers can therefore preview a
+//! claim without paying gas, and the result is guaranteed to match a
+//! successful claim executed against the same state.
+//!
+//! ## Semantics
+//!
+//! ```text
+//! gross_payout = floor(stake * total_pool / winning_stake)   (proportional)
+//! fee          = floor(gross_payout * fee_bps / 10_000)
+//! net_payout   = gross_payout - fee
+//! ```
+//!
+//! All divisions round **down**, keeping any remainder inside the contract.
+//! Eligibility is evaluated with the same predicate as settlement: a claim is
+//! eligible only when the market is resolved, the outcome matches, the stake
+//! is positive, and the winning side has non-zero stake.
+
+use crate::payouts::{compute_settlement_payout, SettlementComputation};
+
+/// Read-only settlement quote for a single position.
+///
+/// Every field is derived deterministically from the supplied inputs; calling
+/// the view twice with the same inputs always yields the same quote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementQuote {
+    /// Whether the position is eligible to claim at all.
+    pub eligible: bool,
+    /// Gross payout before the protocol fee (floored).
+    pub gross_payout: i128,
+    /// Protocol fee withheld from the gross payout (floored).
+    pub fee: i128,
+    /// Net amount transferred to the claimant (`gross_payout - fee`).
+    pub net_payout: i128,
+    /// Rounding remainder retained by the contract
+    /// (`stake * total_pool - gross_payout * winning_stake` scaled down).
+    pub rounding_remainder: i128,
+}
+
+impl SettlementQuote {
+    /// A quote for an ineligible position: zero payouts and no fee.
+    pub const fn ineligible() -> Self {
+        Self {
+            eligible: false,
+            gross_payout: 0,
+            fee: 0,
+            net_payout: 0,
+            rounding_remainder: 0,
+        }
+    }
+}
+
+/// Compute a deterministic settlement quote for a position.
+///
+/// This is the read-only counterpart of the claim path.  It calls the shared
+/// [`compute_settlement_payout`] helper so fee, rounding, and eligibility
+/// semantics cannot drift from settlement.
+///
+/// # Arguments
+/// * `market_resolved` - whether the market has been resolved.
+/// * `position_won` - whether the position's outcome matches the resolved one.
+/// * `stake` - the position's stake (base token units).
+/// * `total_pool` - total stake across all positions in the market.
+/// * `winning_stake` - total stake on the winning side.
+/// * `fee_bps` - protocol fee in basis points (capped at `MAX_SLIPPAGE_BPS`).
+///
+/// # Returns
+/// A [`SettlementQuote`].  Ineligible positions return
+/// [`SettlementQuote::ineligible`] rather than an error so callers can render
+/// a uniform view.
+pub fn compute_settlement_quote(
+    market_resolved: bool,
+    position_won: bool,
+    stake: i128,
+    total_pool: i128,
+    winning_stake: i128,
+    fee_bps: u32,
+) -> SettlementQuote {
+    let eligible = market_resolved && position_won && stake > 0 && winning_stake > 0;
+    if !eligible {
+        return SettlementQuote::ineligible();
+    }
+
+    let computation: SettlementComputation =
+        compute_settlement_payout(stake, total_pool, winning_stake, fee_bps);
+
+    SettlementQuote {
+        eligible: true,
+        gross_payout: computation.gross_payout,
+        fee: computation.fee,
+        net_payout: computation.net_payout,
+        rounding_remainder: computation.rounding_remainder,
+    }
+}
+
+#[cfg(test)]
+mod settlement_quote_tests {
+    use super::*;
+
+    #[test]
+    fn test_quote_matches_shared_settlement_computation() {
+        let quote = compute_settlement_quote(true, true, 250, 1_000, 500, 100);
+        let expected = compute_settlement_payout(250, 1_000, 500, 100);
+        assert!(quote.eligible);
+        assert_eq!(quote.gross_payout, expected.gross_payout);
+        assert_eq!(quote.fee, expected.fee);
+        assert_eq!(quote.net_payout, expected.net_payout);
+        assert_eq!(quote.rounding_remainder, expected.rounding_remainder);
+    }
+
+    #[test]
+    fn test_quote_is_deterministic() {
+        let a = compute_settlement_quote(true, true, 333, 1_000, 777, 250);
+        let b = compute_settlement_quote(true, true, 333, 1_000, 777, 250);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_ineligible_when_market_unresolved() {
+        let quote = compute_settlement_quote(false, true, 100, 1_000, 500, 100);
+        assert_eq!(quote, SettlementQuote::ineligible());
+    }
+
+    #[test]
+    fn test_ineligible_when_position_lost() {
+        let quote = compute_settlement_quote(true, false, 100, 1_000, 500, 100);
+        assert_eq!(quote, SettlementQuote::ineligible());
+    }
+
+    #[test]
+    fn test_ineligible_when_stake_zero() {
+        let quote = compute_settlement_quote(true, true, 0, 1_000, 500, 100);
+        assert_eq!(quote, SettlementQuote::ineligible());
+    }
+
+    #[test]
+    fn test_ineligible_when_winning_stake_zero() {
+        let quote = compute_settlement_quote(true, true, 100, 1_000, 0, 100);
+        assert_eq!(quote, SettlementQuote::ineligible());
+    }
+
+    #[test]
+    fn test_rounding_remainder_is_non_negative() {
+        let quote = compute_settlement_quote(true, true, 1, 1_000, 3, 100);
+        assert!(quote.eligible);
+        assert!(quote.rounding_remainder >= 0);
+        assert_eq!(quote.net_payout, quote.gross_payout - quote.fee);
+    }
+}

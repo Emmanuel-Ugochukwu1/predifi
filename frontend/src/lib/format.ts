@@ -7,11 +7,55 @@ export const TOKEN_DECIMALS = 18;
 export const BASE_UNIT_FACTOR = 10n ** BigInt(TOKEN_DECIMALS);
 
 /**
+ * Bounds for token decimals metadata. Metadata is untrusted display input:
+ * values outside these bounds (or malformed values) fall back to
+ * TOKEN_DECIMALS so display formatting can never throw or mis-scale.
+ */
+export const MIN_TOKEN_DECIMALS = 0;
+export const MAX_TOKEN_DECIMALS = 36;
+
+/**
+ * Normalize untrusted token decimals metadata into a bounded integer.
+ * Returns the fallback (TOKEN_DECIMALS) when metadata is missing, not a
+ * finite integer, or outside [MIN_TOKEN_DECIMALS, MAX_TOKEN_DECIMALS].
+ */
+export function resolveTokenDecimals(
+  metadataDecimals: unknown,
+  fallback: number = TOKEN_DECIMALS,
+): number {
+  const safeFallback = isBoundedDecimals(fallback) ? fallback : TOKEN_DECIMALS;
+  if (typeof metadataDecimals !== "number" || !Number.isInteger(metadataDecimals)) {
+    return safeFallback;
+  }
+  if (!isBoundedDecimals(metadataDecimals)) {
+    return safeFallback;
+  }
+  return metadataDecimals;
+}
+
+function isBoundedDecimals(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= MIN_TOKEN_DECIMALS &&
+    value <= MAX_TOKEN_DECIMALS
+  );
+}
+
+function assertBoundedDecimals(decimals: number, label: string): void {
+  if (!isBoundedDecimals(decimals)) {
+    throw new Error(
+      `${label} must be an integer between ${MIN_TOKEN_DECIMALS} and ${MAX_TOKEN_DECIMALS}`,
+    );
+  }
+}
+
+/**
  * Parse a human-readable decimal string into integer base units.
  * Accepts an optional leading sign and up to TOKEN_DECIMALS fractional digits.
  * Throws on malformed input or excess precision.
  */
 export function toBaseUnits(value: string, decimals: number = TOKEN_DECIMALS): bigint {
+  assertBoundedDecimals(decimals, "decimals");
   const trimmed = value.trim();
   if (trimmed === "") {
     throw new Error("Cannot convert empty string to base units");
@@ -42,6 +86,7 @@ export function toBaseUnits(value: string, decimals: number = TOKEN_DECIMALS): b
  * decimal point.
  */
 export function fromBaseUnits(baseUnits: bigint, decimals: number = TOKEN_DECIMALS): string {
+  assertBoundedDecimals(decimals, "decimals");
   const negative = baseUnits < 0n;
   const magnitude = negative ? -baseUnits : baseUnits;
   const factor = 10n ** BigInt(decimals);
@@ -61,16 +106,21 @@ export function fromBaseUnits(baseUnits: bigint, decimals: number = TOKEN_DECIMA
  * Format integer base units for display with a fixed number of fractional
  * digits (defaults to the token precision policy). Rounds half-up at the
  * display boundary without ever touching floating point.
+ *
+ * `decimals` is treated as untrusted token metadata and is normalized via
+ * resolveTokenDecimals, so missing or out-of-range metadata falls back to
+ * TOKEN_DECIMALS instead of throwing. This only affects the rendered string;
+ * the caller's base-unit amount is never modified.
  */
 export function formatTokenAmount(
   baseUnits: bigint,
   options: { decimals?: number; displayDecimals?: number } = {},
 ): string {
-  const decimals = options.decimals ?? TOKEN_DECIMALS;
+  const decimals = resolveTokenDecimals(options.decimals);
   const displayDecimals = options.displayDecimals ?? decimals;
 
-  if (displayDecimals < 0) {
-    throw new Error("displayDecimals must be non-negative");
+  if (!Number.isInteger(displayDecimals) || displayDecimals < 0) {
+    throw new Error("displayDecimals must be a non-negative integer");
   }
 
   const negative = baseUnits < 0n;
@@ -90,6 +140,23 @@ export function formatTokenAmount(
   }
 
   return negative ? `-${result}` : result;
+}
+
+/**
+ * Format integer base units for display using untrusted token metadata.
+ * Missing, malformed, or out-of-range decimals fall back to TOKEN_DECIMALS.
+ * Settlement amounts must always be computed from baseUnits, never from the
+ * formatted string.
+ */
+export function formatTokenAmountFromMetadata(
+  baseUnits: bigint,
+  metadataDecimals: unknown,
+  options: { displayDecimals?: number } = {},
+): string {
+  return formatTokenAmount(baseUnits, {
+    decimals: resolveTokenDecimals(metadataDecimals),
+    displayDecimals: options.displayDecimals,
+  });
 }
 
 /**

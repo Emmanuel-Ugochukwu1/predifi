@@ -4,7 +4,7 @@
 //! Storage retention: see `RETENTION_*` constants and `bump_ttl` /
 //! `extend_persistent` / `extend_temporary` helpers in `lib.rs`.
 
-use soroban_sdk::{contractimpl, log, token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{contractimpl, log, token, Address, Bytes, Env, String, Symbol, Vec};
 
 use crate::gas_opt;
 // NB: a merge conflict once duplicated this whole `use` block (upstream #167/#163)
@@ -22,6 +22,93 @@ use crate::{
     EMERGENCY_CANCEL_MULTISIG_THRESHOLD, INITIAL_LIQUIDITY_SAFETY_MARGIN_BPS,
     MAX_AGGREGATE_STAKE_PER_POOL, MAX_OUTCOMES_PER_POOL, MAX_POOL_DURATION, UNRESOLVED_OUTCOME,
 };
+
+/// Stable semantic identifier for a market outcome (issue #409).
+///
+/// Decouples outcome identity from its positional index so that outcome
+/// identity survives reordering, insertion, or migration of the legacy
+/// positional representation. The value is a deterministic, collision-resistant
+/// 32-byte digest of `(pool_id, canonicalized_label)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OutcomeId(pub Bytes);
+
+impl OutcomeId {
+    /// Length in bytes of the canonical `OutcomeId` encoding.
+    pub const LEN: u32 = 32;
+
+    /// Canonicalize an outcome label before hashing.
+    ///
+    /// Canonicalization is intentionally conservative and deterministic:
+    /// - leading and trailing ASCII whitespace (space, tab, CR, LF) is trimmed;
+    /// - runs of internal ASCII whitespace are collapsed to a single space;
+    /// - ASCII letters are lowercased.
+    ///
+    /// Non-ASCII bytes are preserved verbatim so that labels remain
+    /// distinguishable and the transformation is stable across platforms.
+    pub fn canonicalize_label(env: &Env, label: &String) -> Bytes {
+        let raw = label.to_bytes();
+        let len = raw.len();
+        let mut out = Bytes::new(env);
+        let mut pending_space = false;
+        let mut started = false;
+
+        for i in 0..len {
+            let b = raw.get(i).unwrap_or(0);
+            let is_ws = b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+            if is_ws {
+                if started {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                out.push_back(b' ');
+                pending_space = false;
+            }
+            started = true;
+            let normalized = if b.is_ascii_uppercase() { b + 32 } else { b };
+            out.push_back(normalized);
+        }
+
+        out
+    }
+
+    /// Derive the canonical `OutcomeId` for `(pool_id, label)`.
+    ///
+    /// The encoding is `sha256(pool_id_be_bytes || 0x00 || canonical_label)`.
+    /// Including the pool id guarantees that identical labels in different
+    /// pools produce distinct identifiers, and the separator byte prevents
+    /// ambiguity between the pool id prefix and the label bytes.
+    pub fn derive(env: &Env, pool_id: u64, label: &String) -> OutcomeId {
+        let canonical = Self::canonicalize_label(env, label);
+        let mut preimage = Bytes::new(env);
+        for shift in (0..8u32).rev() {
+            preimage.push_back(((pool_id >> (shift * 8)) & 0xFF) as u8);
+        }
+        preimage.push_back(0u8);
+        let clen = canonical.len();
+        for i in 0..clen {
+            preimage.push_back(canonical.get(i).unwrap_or(0));
+        }
+        let digest = env.crypto().sha256(&preimage);
+        OutcomeId(Bytes::from_slice(env, &digest.to_array()))
+    }
+
+    /// Raw bytes of the identifier.
+    pub fn as_bytes(&self) -> &Bytes {
+        &self.0
+    }
+
+    /// Length of the identifier in bytes.
+    pub fn len(&self) -> u32 {
+        self.0.len()
+    }
+
+    /// Returns true when the identifier is empty (never true for a derived id).
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+}
 
 #[contractimpl]
 impl PredifiContract {
@@ -575,6 +662,28 @@ impl PredifiContract {
             .instance()
             .get(&DataKey::PoolIdCtr)
             .unwrap_or(0);
+
+        // Issue #409 — derive stable semantic identifiers for every outcome and
+        // reject duplicates. Identifiers are derived from the canonicalized
+        // label, so two labels that differ only in case or whitespace collide
+        // and are rejected at creation time.
+        if config.outcome_descriptions.len() != options_count {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+        }
+        let mut outcome_ids: Vec<OutcomeId> = Vec::new(&env);
+        for i in 0..options_count {
+            let label = config
+                .outcome_descriptions
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData));
+            let id = OutcomeId::derive(&env, pool_id, &label);
+            for existing in outcome_ids.iter() {
+                if existing == id {
+                    soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+                }
+            }
+            outcome_ids.push_back(id);
+        }
         // Initialize pool data structure
         let pool = Pool {
             start_time: config.start_time,
@@ -628,6 +737,21 @@ impl PredifiContract {
         let stakes_key = DataKey::OutStakes(pool_id);
         env.storage().persistent().set(&stakes_key, &initial_stakes);
         Self::extend_persistent(&env, &stakes_key);
+
+        // Issue #409 — persist the semantic identifiers alongside the legacy
+        // positional index. Both representations are kept in sync so existing
+        // index-based callers continue to work unchanged.
+        let outcome_ids_key = DataKey::PoolOutcomeIds(pool_id);
+        env.storage()
+            .persistent()
+            .set(&outcome_ids_key, &outcome_ids);
+        Self::extend_persistent(&env, &outcome_ids_key);
+        for i in 0..outcome_ids.len() {
+            let id = outcome_ids.get(i).unwrap();
+            let id_key = DataKey::OutcomeIdIndex(pool_id, id.clone());
+            env.storage().persistent().set(&id_key, &i);
+            Self::extend_persistent(&env, &id_key);
+        }
 
         // Transfer initial liquidity from creator to contract if provided
         if config.initial_liquidity > 0 {
@@ -1628,6 +1752,93 @@ impl PredifiContract {
         Self::extend_persistent(&env, &pool_key);
 
         Self::get_outcome_stakes(&env, pool_id, pool.options_count)
+    }
+
+    /// Return the ordered list of semantic outcome identifiers for a pool
+    /// (issue #409).
+    ///
+    /// The returned vector is positionally aligned with the legacy outcome
+    /// index: `ids[i]` is the identifier for outcome index `i`. Returns an
+    /// empty vector for pools that have not been migrated yet.
+    pub fn get_pool_outcome_ids(env: Env, pool_id: u64) -> Vec<OutcomeId> {
+        let key = DataKey::PoolOutcomeIds(pool_id);
+        if let Some(ids) = env.storage().persistent().get::<_, Vec<OutcomeId>>(&key) {
+            Self::extend_persistent(&env, &key);
+            return ids;
+        }
+        Vec::new(&env)
+    }
+
+    /// Look up the semantic identifier for a positional outcome index.
+    ///
+    /// Returns `None` when the pool has not been migrated or the index is out
+    /// of range.
+    pub fn get_outcome_id(env: Env, pool_id: u64, outcome: u32) -> Option<OutcomeId> {
+        let ids = Self::get_pool_outcome_ids(env, pool_id);
+        ids.get(outcome)
+    }
+
+    /// Resolve a semantic identifier back to its legacy positional index.
+    ///
+    /// Returns `None` when the identifier is unknown for the pool.
+    pub fn get_outcome_index_by_id(env: Env, pool_id: u64, outcome_id: OutcomeId) -> Option<u32> {
+        let key = DataKey::OutcomeIdIndex(pool_id, outcome_id);
+        if let Some(idx) = env.storage().persistent().get::<_, u32>(&key) {
+            Self::extend_persistent(&env, &key);
+            return Some(idx);
+        }
+        None
+    }
+
+    /// Idempotent migration/backfill entry point for issue #409.
+    ///
+    /// Assigns semantic identifiers to a pool created before identifiers
+    /// existed. The operation is permissionless and safe to call repeatedly:
+    /// if the pool already has identifiers stored, the existing set is
+    /// returned unchanged. Duplicate identifiers (which can only arise from
+    /// legacy pools with colliding labels) are rejected with
+    /// `PredifiError::InvalidData` so that operators can resolve the
+    /// ambiguity off-chain before retrying.
+    pub fn migrate_pool_outcome_ids(env: Env, pool_id: u64) -> Result<Vec<OutcomeId>, PredifiError> {
+        let pool_key = DataKey::Pool(pool_id);
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let ids_key = DataKey::PoolOutcomeIds(pool_id);
+        if let Some(existing) = env.storage().persistent().get::<_, Vec<OutcomeId>>(&ids_key) {
+            Self::extend_persistent(&env, &ids_key);
+            return Ok(existing);
+        }
+
+        let mut outcome_ids: Vec<OutcomeId> = Vec::new(&env);
+        for i in 0..pool.options_count {
+            let label = pool
+                .outcome_descriptions
+                .get(i)
+                .ok_or(PredifiError::InvalidData)?;
+            let id = OutcomeId::derive(&env, pool_id, &label);
+            for existing in outcome_ids.iter() {
+                if existing == id {
+                    return Err(PredifiError::InvalidData);
+                }
+            }
+            outcome_ids.push_back(id);
+        }
+
+        env.storage().persistent().set(&ids_key, &outcome_ids);
+        Self::extend_persistent(&env, &ids_key);
+        for i in 0..outcome_ids.len() {
+            let id = outcome_ids.get(i).unwrap();
+            let id_key = DataKey::OutcomeIdIndex(pool_id, id);
+            env.storage().persistent().set(&id_key, &i);
+            Self::extend_persistent(&env, &id_key);
+        }
+
+        Ok(outcome_ids)
     }
 
     /// Get a specific outcome's stake (backward compatible).
