@@ -146,6 +146,9 @@ pub use quote::{
 };
 pub use quote::LiquidityQuote as PureQuote;
 pub use quote::QuotePoolState as PureQuotePoolState;
+};
+pub use quote::LiquidityQuote as PureQuote;
+pub use quote::QuotePoolState as PureQuotePoolState;
 pub use protocol_admin::{
     AdminAction, AdminProposal, AdminThresholdConfig, EmergencyRecoveryState, ProtocolAdminError,
     DEFAULT_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD, MIN_ADMIN_THRESHOLD,

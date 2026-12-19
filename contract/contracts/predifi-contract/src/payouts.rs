@@ -318,7 +318,6 @@ pub fn quote_settlement(input: &SettlementInput) -> Result<SettlementQuote, Pred
 }
 
 /// Input parameters for payout computation.
-=======
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PayoutBreakdown {
     /// Gross winnings (user_stake * payout_pool / winning_stake).
