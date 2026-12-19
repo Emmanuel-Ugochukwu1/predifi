@@ -6,6 +6,7 @@ import {
   verifyContractIdentity,
   type ContractIdentityDiagnostic,
 } from "@/lib/deploymentManifest";
+import type { WalletError } from "@/lib/walletErrors";
 
 /** Stellar / Soroban — no canonical EVM chain for this app.
  *  Set to the chain you actually target; null means "any chain is wrong
@@ -31,27 +32,6 @@ export interface NetworkMismatchError {
   message: string;
 }
 
-/** Diagnostic describing why the configured contract identity could not be
- *  verified against the pinned deployment manifest. */
-export interface ContractIdentityDiagnostic {
-  /** Machine-readable reason code. */
-  code:
-    | "manifest-unavailable"
-    | "manifest-stale"
-    | "contract-mismatch"
-    | "network-mismatch"
-    | "interface-unsupported";
-  /** Human-readable explanation surfaced to the user. */
-  message: string;
-  /** Contract ID the app is configured with (if any). */
-  configuredContractId: string | null;
-  /** Contract ID pinned in the manifest (if any). */
-  expectedContractId: string | null;
-  /** Network the app is configured for. */
-  configuredNetwork: string | null;
-  /** Network pinned in the manifest (if any). */
-  expectedNetwork: string | null;
-}
 
 export interface NetworkGuardState {
   /** True when wallet is connected on the wrong chain. */
@@ -73,6 +53,16 @@ export interface NetworkGuardState {
   contractIdentityDiagnostic: ContractIdentityDiagnostic | null;
   /** True when any guard condition (network or contract identity) disables mutations. */
   isMutationDisabled: boolean;
+  /**
+   * Alias for isMutationDisabled — used by useStellarTransaction.
+   * True when mutations must be blocked due to network or identity mismatch.
+   */
+  mutationsDisabled: boolean;
+  /**
+   * Alias for contractIdentityDiagnostic cast to WalletError — used by
+   * useStellarTransaction to surface the reason mutations are blocked.
+   */
+  diagnostic: WalletError | null;
   /** Trigger the programmatic network switch; resolves when done or rejects on user cancel. */
   switchNetwork: () => Promise<void>;
   /** Re-read the wallet's current chain and update mismatch state. */
@@ -81,14 +71,13 @@ export interface NetworkGuardState {
   switchError: string | null;
   /** Structured recovery hint when switch fails. */
   switchRecoveryAction: string | null;
-  /** 
+  /**
    * Check network immediately before transaction submission.
    * Returns null if network is correct, or NetworkMismatchError if wrong.
    * Call this just before submitting any transaction to catch mid-session network switches.
    */
   checkNetworkBeforeSubmit: () => Promise<NetworkMismatchError | null>;
 }
-=======
 
 const CHAIN_NAMES: Record<string, string> = {
   "0x1": "Ethereum Mainnet",
@@ -287,6 +276,17 @@ export function useNetworkGuard(): NetworkGuardState {
     isContractIdentityInvalid,
     contractIdentityDiagnostic,
     isMutationDisabled,
+    // Aliases consumed by useStellarTransaction
+    mutationsDisabled: isMutationDisabled,
+    diagnostic: contractIdentityDiagnostic
+      ? {
+          code: "UNKNOWN" as const,
+          title: "Contract identity unverified",
+          message: contractIdentityDiagnostic.message,
+          recoveryAction:
+            "Verify the deployment manifest matches the configured contract before submitting.",
+        }
+      : null,
     switchNetwork,
     recheckNetwork,
     switchError,
