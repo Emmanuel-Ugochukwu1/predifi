@@ -15,6 +15,8 @@ use sqlx::PgPool;
 use tracing::{error, info, instrument, warn};
 
 use crate::config::Config;
+use crate::rpc_resilience::{ResilientRpcClient, RpcError};
+use crate::rpc_quota::{PriorityClass, QuotaManager, RpcMethod};
 
 /// Result of a single pool sync operation.
 #[derive(Debug)]
@@ -29,31 +31,130 @@ pub struct PoolSyncResult {
     pub fixed: bool,
 }
 
-/// Fetch `total_stake` for a pool from the Soroban contract via the backend
-/// RPC helper. Returns `None` if the pool is not found on-chain.
+/// Canonical, position-independent identity for a market outcome (#409).
 ///
-/// This calls `get_pool_outcome_stakes` on the predifi contract and sums
-/// all outcome stakes to compute the total.
-#[instrument(skip(config), name = "sync.fetch_contract_total_stake",
+/// Outcome identity is derived from the pool ID and a stable semantic key
+/// (e.g. `"yes"` / `"no"` or a hashed label) rather than the outcome's index in
+/// the on-chain vector, so reordering or inserting outcomes never silently
+/// re-points existing stakes, claims, or events at a different outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeIdentity {
+    /// On-chain pool identifier.
+    pub pool_id: i64,
+    /// Stable semantic key for the outcome.
+    pub outcome_key: String,
+    /// Canonical `outcome_id` derived from `(pool_id, outcome_key)`.
+    pub outcome_id: String,
+}
+
+/// Claim deadline and residual-fund disposition state for a pool (#410).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimDeadlineState {
+    /// Unix timestamp (seconds) after which claims are no longer accepted.
+    pub claim_deadline: i64,
+    /// Additional seconds granted by an approved outage extension.
+    pub outage_extension_secs: i64,
+    /// `true` once residual unclaimed funds have been swept per governance.
+    pub residual_swept: bool,
+}
+
+impl ClaimDeadlineState {
+    /// Effective deadline including any approved outage extension.
+    pub fn effective_deadline(&self) -> i64 {
+        self.claim_deadline.saturating_add(self.outage_extension_secs)
+    }
+}
+
+/// Compensation state recorded for an emergency cancellation (#414).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergencyCancellationState {
+    /// `true` if the pool was emergency-cancelled on-chain.
+    pub cancelled: bool,
+    /// Total amount refunded to participants.
+    pub refunded_total: i64,
+    /// Total fees retained/returned per cancellation policy.
+    pub fee_total: i64,
+    /// Total referral compensation paid out.
+    pub referral_total: i64,
+}
+
+impl EmergencyCancellationState {
+    /// Conservation check: refunds + fees + referrals must equal the escrowed
+    /// total that was cancelled. Returns `true` when the invariant holds.
+    pub fn conserves(&self, escrowed_total: i64) -> bool {
+        self.refunded_total
+            .saturating_add(self.fee_total)
+            .saturating_add(self.referral_total)
+            == escrowed_total
+    }
+}
+
+/// Snapshot of the contract-side reconciliation state for a single pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolContractState {
+    /// Summed on-chain stake across all outcomes.
+    pub total_stake: i64,
+    /// Canonical outcome identities reported by the contract.
+    pub outcomes: Vec<OutcomeIdentity>,
+    /// Claim deadline / residual sweep state.
+    pub claim_deadline: ClaimDeadlineState,
+    /// Emergency cancellation compensation state.
+    pub emergency: EmergencyCancellationState,
+}
+
+/// Derive the canonical `outcome_id` for a `(pool_id, outcome_key)` pair.
+///
+/// The encoding is deterministic and position-independent: the pool ID and the
+/// trimmed, lower-cased semantic key are joined with a `:` separator. This is
+/// the single source of truth used by both the contract event decoder and the
+/// backend storage layer so outcome identity never depends on vector index.
+pub fn canonical_outcome_id(pool_id: i64, outcome_key: &str) -> String {
+    let normalized = outcome_key.trim().to_ascii_lowercase();
+    format!("{pool_id}:{normalized}")
+}
+
+/// Build an [`OutcomeIdentity`] from a pool ID and semantic key.
+pub fn outcome_identity(pool_id: i64, outcome_key: &str) -> OutcomeIdentity {
+    OutcomeIdentity {
+        pool_id,
+        outcome_key: outcome_key.trim().to_ascii_lowercase(),
+        outcome_id: canonical_outcome_id(pool_id, outcome_key),
+    }
+}
+
+/// Fetch `total_stake` for a pool from the Soroban contract.
+///
+/// This calls `get_pool_outcome_stakes` on the predifi contract (simulated,
+/// so the call is idempotent and safe to retry) and sums all outcome stakes.
+/// Goes through the [`QuotaManager`] so the request is charged against the
+/// network's per-method budget, scheduled under the `Background` priority
+/// class (indexing must never starve user transaction preparation), and
+/// failed over across healthy providers with bounded retries (#105).
+///
+/// `simulateTransaction` is read-only and idempotent, so retries and provider
+/// failover can never cause a duplicate state change. When providers disagree
+/// the manager's quorum policy decides which response is authoritative; a
+/// disagreement that cannot be resolved surfaces as an error and the pool is
+/// left untouched for the next pass.
+#[instrument(skip(config, rpc, quota), name = "sync.fetch_contract_total_stake",
     fields(pool_id = pool_id))]
-async fn fetch_contract_total_stake(config: &Config, pool_id: i64) -> Option<i64> {
-    // Build the Soroban RPC request — we call `get_pool_outcome_stakes(pool_id)`.
-    // The response is a map of outcome_index → stake_amount; we sum the values.
-    let rpc_url = format!("{}/", config.stellar_rpc_url);
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "simulateTransaction",
-        "params": {
-            "transaction": build_get_stakes_xdr(config, pool_id)
-        }
+async fn fetch_contract_total_stake(
+    config: &Config,
+    rpc: &ResilientRpcClient,
+    quota: &QuotaManager,
+    pool_id: i64,
+) -> Result<Option<i64>, RpcError> {
+    let params = serde_json::json!({
+        "transaction": build_get_stakes_xdr(config, pool_id)
     });
-
-    let client = reqwest::Client::new();
-    let response = client.post(&rpc_url).json(&payload).send().await.ok()?;
-
-    let body: serde_json::Value = response.json().await.ok()?;
-    parse_total_stake_from_rpc(&body)
+    let result = quota
+        .execute(
+            RpcMethod::SimulateTransaction,
+            PriorityClass::Background,
+            || rpc.call("simulateTransaction", params.clone()),
+        )
+        .await?;
+    Ok(parse_total_stake_from_rpc(&result))
 }
 
 /// Build a minimal XDR string for simulating `get_pool_outcome_stakes(pool_id)`.
@@ -74,11 +175,11 @@ fn build_get_stakes_xdr(_config: &Config, _pool_id: i64) -> String {
 
 /// Parse the summed total stake from a Soroban RPC simulate response.
 fn parse_total_stake_from_rpc(body: &serde_json::Value) -> Option<i64> {
-    // The result is expected under body["result"]["results"][0]["xdr"] as a
-    // SCVal map of (u32 outcome → i128 stake). We sum all values.
-    // This is a minimal parser for the happy path; production code should use
-    // the stellar-xdr crate for full XDR decoding.
-    let results = body.get("result")?.get("results")?.as_array()?;
+    // `body` is the JSON-RPC `result` object. The value is expected under
+    // `results[0].xdr` as a SCVal map of (u32 outcome → i128 stake). We sum
+    // all values. This is a minimal parser for the happy path; production
+    // code should use the stellar-xdr crate for full XDR decoding.
+    let results = body.get("results")?.as_array()?;
 
     if results.is_empty() {
         return None;
@@ -98,6 +199,112 @@ async fn fix_pool_stake(db: &PgPool, pool_id: i64, correct_stake: i64) -> Result
         .bind(pool_id)
         .execute(db)
         .await?;
+    Ok(())
+}
+
+/// Reconcile canonical outcome identities for a pool (#409).
+///
+/// Upserts each contract-reported outcome keyed by its canonical `outcome_id`
+/// so that outcome identity is decoupled from positional index. Outcomes that
+/// exist in the DB but are no longer reported by the contract are left in place
+/// (never deleted) to preserve historical stake/claim references.
+#[instrument(skip(db), name = "sync.reconcile_outcomes",
+    fields(pool_id = pool_id, outcomes = outcomes.len()))]
+async fn reconcile_outcomes(
+    db: &PgPool,
+    pool_id: i64,
+    outcomes: &[OutcomeIdentity],
+) -> Result<(), sqlx::Error> {
+    for outcome in outcomes {
+        sqlx::query(
+            "INSERT INTO pool_outcomes (pool_id, outcome_id, outcome_key) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (outcome_id) DO UPDATE SET outcome_key = EXCLUDED.outcome_key",
+        )
+        .bind(pool_id)
+        .bind(&outcome.outcome_id)
+        .bind(&outcome.outcome_key)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Reconcile claim deadline, outage extension, and residual sweep state (#410).
+#[instrument(skip(db), name = "sync.reconcile_claim_deadline",
+    fields(pool_id = pool_id, deadline = state.effective_deadline()))]
+async fn reconcile_claim_deadline(
+    db: &PgPool,
+    pool_id: i64,
+    state: &ClaimDeadlineState,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE pools SET claim_deadline = $1, outage_extension_secs = $2, \
+         residual_swept = $3 WHERE pool_id = $4",
+    )
+    .bind(state.claim_deadline)
+    .bind(state.outage_extension_secs)
+    .bind(state.residual_swept)
+    .bind(pool_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reconcile emergency-cancellation compensation state (#414).
+///
+/// Refuses to persist a compensation record that violates escrow conservation
+/// (refunds + fees + referrals must equal the cancelled escrow total) so a
+/// partial or corrupt on-chain report can never overwrite good DB state.
+#[instrument(skip(db), name = "sync.reconcile_emergency_cancellation",
+    fields(pool_id = pool_id, cancelled = state.cancelled))]
+async fn reconcile_emergency_cancellation(
+    db: &PgPool,
+    pool_id: i64,
+    escrowed_total: i64,
+    state: &EmergencyCancellationState,
+) -> Result<(), sqlx::Error> {
+    if state.cancelled && !state.conserves(escrowed_total) {
+        warn!(
+            pool_id,
+            escrowed_total,
+            refunded = state.refunded_total,
+            fees = state.fee_total,
+            referrals = state.referral_total,
+            "emergency cancellation compensation violates escrow conservation — skipping"
+        );
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE pools SET emergency_cancelled = $1, refunded_total = $2, \
+         fee_total = $3, referral_total = $4 WHERE pool_id = $5",
+    )
+    .bind(state.cancelled)
+    .bind(state.refunded_total)
+    .bind(state.fee_total)
+    .bind(state.referral_total)
+    .bind(pool_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reconcile all protocol-level state for a pool against the contract snapshot.
+///
+/// Applies outcome identity (#409), claim deadline / residual sweep (#410), and
+/// emergency-cancellation compensation (#414) reconciliation in a single pass.
+#[instrument(skip(db), name = "sync.reconcile_pool_state",
+    fields(pool_id = pool_id))]
+pub async fn reconcile_pool_state(
+    db: &PgPool,
+    pool_id: i64,
+    escrowed_total: i64,
+    state: &PoolContractState,
+) -> Result<(), sqlx::Error> {
+    reconcile_outcomes(db, pool_id, &state.outcomes).await?;
+    reconcile_claim_deadline(db, pool_id, &state.claim_deadline).await?;
+    reconcile_emergency_cancellation(db, pool_id, escrowed_total, &state.emergency).await?;
     Ok(())
 }
 
@@ -133,12 +340,17 @@ pub async fn run_full_sync(
     let mut fixed_count = 0u32;
     let mut error_count = 0u32;
 
+    let rpc = ResilientRpcClient::from_config(config);
+    // Shared quota/failover manager: enforces per-network request budgets,
+    // priority classes and provider health/fallback ordering (#105).
+    let quota = QuotaManager::from_config(config);
+
     for row in &rows {
         let pool_id = row.pool_id;
         let db_stake = row.total_stake;
 
-        match fetch_contract_total_stake(config, pool_id).await {
-            Some(contract_stake) => {
+        match fetch_contract_total_stake(config, &rpc, &quota, pool_id).await {
+            Ok(Some(contract_stake)) => {
                 let needs_fix = db_stake != contract_stake;
                 if needs_fix {
                     warn!(
@@ -159,8 +371,30 @@ pub async fn run_full_sync(
                     fixed: needs_fix,
                 });
             }
-            None => {
-                warn!(pool_id, "could not fetch on-chain stake — skipping");
+            Ok(None) => {
+                warn!(pool_id, "pool not found on-chain — skipping");
+                error_count += 1;
+            }
+            Err(RpcError::CircuitOpen) => {
+                // All providers are unhealthy or the quota manager exhausted
+                // its bounded retries: stop this pass instead of queueing a
+                // failure per remaining pool. The next pass retries.
+                warn!(pool_id, "rpc providers unavailable — aborting sync pass early");
+                error_count += 1;
+                break;
+            }
+            Err(RpcError::RateLimited) => {
+                // Budget exhausted for this network. Back off the whole pass
+                // rather than hammering the provider; the next pass resumes.
+                warn!(pool_id, "rpc request budget exhausted — aborting sync pass early");
+                error_count += 1;
+                break;
+            }
+            Err(e) => {
+                // Includes unresolved provider disagreement: leave the DB row
+                // untouched (contract is truth only when confirmed) and retry
+                // on the next pass.
+                warn!(pool_id, error = %e, "could not fetch on-chain stake — skipping");
                 error_count += 1;
             }
         }
@@ -174,4 +408,48 @@ pub async fn run_full_sync(
     );
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_outcome_id_is_position_independent() {
+        let a = canonical_outcome_id(42, "Yes");
+        let b = canonical_outcome_id(42, "  yes ");
+        assert_eq!(a, b);
+        assert_eq!(a, "42:yes");
+        assert_ne!(canonical_outcome_id(42, "yes"), canonical_outcome_id(43, "yes"));
+    }
+
+    #[test]
+    fn outcome_identity_normalizes_key() {
+        let id = outcome_identity(7, "  No ");
+        assert_eq!(id.pool_id, 7);
+        assert_eq!(id.outcome_key, "no");
+        assert_eq!(id.outcome_id, "7:no");
+    }
+
+    #[test]
+    fn claim_deadline_effective_includes_extension() {
+        let state = ClaimDeadlineState {
+            claim_deadline: 1_000,
+            outage_extension_secs: 250,
+            residual_swept: false,
+        };
+        assert_eq!(state.effective_deadline(), 1_250);
+    }
+
+    #[test]
+    fn emergency_cancellation_conservation_holds() {
+        let state = EmergencyCancellationState {
+            cancelled: true,
+            refunded_total: 700,
+            fee_total: 200,
+            referral_total: 100,
+        };
+        assert!(state.conserves(1_000));
+        assert!(!state.conserves(1_001));
+    }
 }

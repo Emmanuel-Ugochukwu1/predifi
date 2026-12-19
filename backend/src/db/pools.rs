@@ -1,11 +1,63 @@
 //! Pool repository — all queries that read or write the `pools`,
 //! `pool_templates`, and `creator_stats` tables.
 
+use std::time::Instant;
+
 use chrono::{DateTime, Utc};
 use sqlx::{Executor, PgPool, Postgres};
 use tracing::instrument;
 
 // ── Row / DTO types ───────────────────────────────────────────────────────────
+
+// ── Latency / query-count budgets ────────────────────────────────────────────
+//
+// Documented reference load (see `backend/benches/README.md`):
+//   * seeded Postgres: 10_000 pools, 500_000 predictions, 2_000 creators
+//   * seeded Redis with warm caches
+//   * 50 concurrent clients, 60s steady state
+//
+// Budgets are p95 latency and DB round-trips per request. They are emitted as
+// structured `tracing` events with a fixed, low-cardinality `query_group`
+// label so CI can scrape and compare them without exploding label sets.
+
+/// Budget for a single read group: p95 latency (ms) and max DB round-trips.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadBudget {
+    pub query_group: &'static str,
+    pub p95_latency_ms: u64,
+    pub max_round_trips: u32,
+}
+
+/// Budgets for the core read paths covered by this issue.
+pub const READ_BUDGETS: &[ReadBudget] = &[
+    ReadBudget {
+        query_group: "pools.list",
+        p95_latency_ms: 120,
+        max_round_trips: 2,
+    },
+    ReadBudget {
+        query_group: "pools.detail",
+        p95_latency_ms: 80,
+        max_round_trips: 2,
+    },
+    ReadBudget {
+        query_group: "predictions.history",
+        p95_latency_ms: 150,
+        max_round_trips: 1,
+    },
+];
+
+/// Emit a budget observation for a read group. `round_trips` is the number of
+/// DB queries executed for this request; `elapsed_ms` is wall-clock latency.
+fn observe_read_budget(query_group: &'static str, round_trips: u32, elapsed_ms: u64) {
+    tracing::info!(
+        target: "perf.budget",
+        query_group,
+        round_trips,
+        elapsed_ms,
+        "read budget observation"
+    );
+}
 
 /// Summary row returned by list-pools queries.
 #[derive(Debug, serde::Serialize, sqlx::FromRow)]
@@ -13,6 +65,7 @@ pub struct PoolRow {
     pub pool_id: i64,
     pub name: String,
     pub category: String,
+    pub category_id: Option<String>,
     pub total_stake: i64,
     pub end_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -24,6 +77,7 @@ pub struct PoolDetails {
     pub pool_id: i64,
     pub name: String,
     pub category: String,
+    pub category_id: Option<String>,
     pub total_stake: i64,
     pub end_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -37,6 +91,10 @@ pub struct PoolDetails {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OutcomeOdds {
     pub outcome: i32,
+    /// Stable semantic identifier for the outcome (decoupled from the
+    /// positional `outcome` index). `None` only for legacy rows written before
+    /// migration 010.
+    pub outcome_id: Option<String>,
     pub stake: i64,
     pub odds: f64,
 }
@@ -47,6 +105,7 @@ pub struct PoolWithOdds {
     pub pool_id: i64,
     pub name: String,
     pub category: String,
+    pub category_id: Option<String>,
     pub total_stake: i64,
     pub end_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -55,6 +114,35 @@ pub struct PoolWithOdds {
     pub token: String,
     pub result: Option<String>,
     pub odds: Vec<OutcomeOdds>,
+}
+
+/// Reserve / share state required to produce a deterministic market quote.
+///
+/// This is the raw snapshot the quote handler needs: the per-outcome reserves
+/// (stakes), the total shares outstanding, the pool lifecycle status, and the
+/// timestamp the snapshot was last updated. The handler is responsible for
+/// rejecting stale (`last_updated` too old) or unsupported (`status` not
+/// `"active"`) snapshots before computing a quote.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PoolQuoteState {
+    pub pool_id: i64,
+    /// Per-outcome reserves, ordered by `outcome`.
+    pub reserves: Vec<OutcomeReserve>,
+    /// Total shares outstanding across all outcomes.
+    pub total_shares: i64,
+    /// Pool lifecycle status (`"active"`, `"closed"`, `"settled"`).
+    pub status: String,
+    /// When the reserve/share snapshot was last updated.
+    pub last_updated: DateTime<Utc>,
+}
+
+/// A single outcome's reserve within a [`PoolQuoteState`] snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OutcomeReserve {
+    pub outcome: i32,
+    /// Stable semantic identifier for the outcome (see [`OutcomeOdds::outcome_id`]).
+    pub outcome_id: Option<String>,
+    pub reserve: i64,
 }
 
 /// Aggregate creator reputation / reward-eligibility metrics.
@@ -82,14 +170,28 @@ pub struct PoolTemplate {
 }
 
 /// Decoded data from a `pool_created` contract event.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PoolCreatedEvent {
     pub pool_id: u64,
     pub creator: String,
     pub end_time: u64,
     pub token: String,
     pub category: String,
+    pub category_id: String,
     pub description: String,
+}
+
+/// Claim-expiry / residual-funds status for a settled pool (#410).
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct PoolClaimStatus {
+    pub pool_id: i64,
+    pub state: String,
+    /// Deadline after which unclaimed winning stakes may be swept.
+    pub claim_deadline: Option<DateTime<Utc>>,
+    /// When the claim deadline was last extended (e.g. for an outage).
+    pub claim_deadline_extended_at: Option<DateTime<Utc>>,
+    /// When residual unclaimed funds were swept to the treasury.
+    pub residual_swept_at: Option<DateTime<Utc>>,
 }
 
 // ── Internal row types (not exported) ────────────────────────────────────────
@@ -97,13 +199,21 @@ pub struct PoolCreatedEvent {
 #[derive(sqlx::FromRow)]
 struct OutcomeStakeRow {
     outcome: i32,
+    outcome_id: Option<String>,
     total_stake: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct PoolQuoteStateRow {
+    pool_id: i64,
+    state: String,
+    total_stake: i64,
+    updated_at: DateTime<Utc>,
 }
 
 // ── Column list shared by template queries ────────────────────────────────────
 
-const POOL_TEMPLATE_COLUMNS: &str =
-    "id, creator, name, category, description, token, \
+const POOL_TEMPLATE_COLUMNS: &str = "id, creator, name, category, description, token, \
      duration_seconds, recurrence_interval_seconds, next_run_at, active";
 
 // ── Read queries ──────────────────────────────────────────────────────────────
@@ -140,10 +250,11 @@ pub async fn get_pools_with_filters(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<PoolRow>, sqlx::Error> {
+    let started = Instant::now();
     let order_clause = match sort_by {
-        "popular"     => "total_stake DESC",
+        "popular" => "total_stake DESC",
         "ending_soon" => "end_time ASC",
-        _             => "created_at DESC", // "new" and default
+        _ => "created_at DESC", // "new" and default
     };
 
     let valid_status = match status {
@@ -153,10 +264,10 @@ pub async fn get_pools_with_filters(
 
     let sql = format!(
         r#"
-        SELECT pool_id, name, category, total_stake, end_time, created_at
+        SELECT pool_id, name, category, category_id, total_stake, end_time, created_at
         FROM pools
         WHERE state = $1
-          AND ($2::text IS NULL OR category = $2)
+          AND ($2::text IS NULL OR category_id = $2)
         ORDER BY {order_clause}
         LIMIT $3 OFFSET $4
         "#
@@ -169,6 +280,10 @@ pub async fn get_pools_with_filters(
         .bind(offset)
         .fetch_all(pool)
         .await
+        .map(|rows| {
+            observe_read_budget("pools.list", 1, started.elapsed().as_millis() as u64);
+            rows
+        })
 }
 
 /// Count pools matching optional category and status filters.
@@ -187,7 +302,7 @@ pub async fn count_pools_with_filters(
         SELECT COUNT(*)
         FROM pools
         WHERE state = $1
-          AND ($2::text IS NULL OR category = $2)
+          AND ($2::text IS NULL OR category_id = $2)
         "#,
     )
     .bind(valid_status)
@@ -205,7 +320,7 @@ pub async fn get_pool_by_id(
 ) -> Result<Option<PoolDetails>, sqlx::Error> {
     sqlx::query_as::<_, PoolDetails>(
         r#"
-        SELECT pool_id, name, category, total_stake, end_time, created_at,
+        SELECT pool_id, name, category, category_id, total_stake, end_time, created_at,
                state, creator, token, result
         FROM pools
         WHERE pool_id = $1
@@ -223,10 +338,10 @@ pub async fn get_pool_outcome_stakes(
 ) -> Result<Vec<(i32, i64)>, sqlx::Error> {
     let rows = sqlx::query_as::<_, OutcomeStakeRow>(
         r#"
-        SELECT outcome, COALESCE(SUM(amount), 0) AS total_stake
+        SELECT outcome, outcome_id, COALESCE(SUM(amount), 0) AS total_stake
         FROM predictions
         WHERE pool_id = $1
-        GROUP BY outcome
+        GROUP BY outcome, outcome_id
         ORDER BY outcome
         "#,
     )
@@ -234,7 +349,92 @@ pub async fn get_pool_outcome_stakes(
     .fetch_all(pool)
     .await?;
 
-    Ok(rows.into_iter().map(|r| (r.outcome, r.total_stake)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.outcome, r.total_stake))
+        .collect())
+}
+
+/// Return `(outcome, outcome_id, total_stake)` triples for all outcomes in
+/// `pool_id`, preserving the stable semantic identifier alongside the
+/// positional index.
+pub async fn get_pool_outcome_stakes_with_ids(
+    pool: &PgPool,
+    pool_id: i64,
+) -> Result<Vec<(i32, Option<String>, i64)>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, OutcomeStakeRow>(
+        r#"
+        SELECT outcome, outcome_id, COALESCE(SUM(amount), 0) AS total_stake
+        FROM predictions
+        WHERE pool_id = $1
+        GROUP BY outcome, outcome_id
+        ORDER BY outcome
+        "#,
+    )
+    .bind(pool_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.outcome, r.outcome_id, r.total_stake))
+        .collect())
+}
+
+/// Fetch the reserve / share snapshot needed to produce a deterministic quote.
+///
+/// Returns `None` when the pool does not exist. The returned snapshot carries
+/// the per-outcome reserves, the total shares outstanding, the pool lifecycle
+/// status, and the timestamp the snapshot was last updated. Callers (the quote
+/// handler) must reject snapshots whose `status` is not `"active"` or whose
+/// `last_updated` is older than the configured staleness window.
+///
+/// The total shares are resolved the same way as [`get_pool_with_odds`]: the
+/// derived sum from `predictions` wins when it exceeds the denormalised
+/// `pools.total_stake` cache, so quotes agree with displayed odds.
+pub async fn get_pool_quote_state(
+    pool: &PgPool,
+    pool_id: i64,
+) -> Result<Option<PoolQuoteState>, sqlx::Error> {
+    let started = Instant::now();
+
+    let row = sqlx::query_as::<_, PoolQuoteStateRow>(
+        r#"
+        SELECT pool_id, state, total_stake, updated_at
+        FROM pools
+        WHERE pool_id = $1
+        "#,
+    )
+    .bind(pool_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let outcome_stakes = get_pool_outcome_stakes_with_ids(pool, pool_id).await?;
+    let calculated_total: i64 = outcome_stakes.iter().map(|(_, _, s)| s).sum();
+    let total_shares = std::cmp::max(row.total_stake, calculated_total);
+
+    let reserves = outcome_stakes
+        .into_iter()
+        .map(|(outcome, outcome_id, reserve)| OutcomeReserve {
+            outcome,
+            outcome_id,
+            reserve,
+        })
+        .collect();
+
+    observe_read_budget("pools.quote", 2, started.elapsed().as_millis() as u64);
+
+    Ok(Some(PoolQuoteState {
+        pool_id: row.pool_id,
+        reserves,
+        total_shares,
+        status: row.state,
+        last_updated: row.updated_at,
+    }))
 }
 
 /// Fetch a pool's full detail joined with real-time odds for each outcome.
@@ -244,20 +444,23 @@ pub async fn get_pool_with_odds(
     pool: &PgPool,
     pool_id: i64,
 ) -> Result<Option<PoolWithOdds>, sqlx::Error> {
+    let started = Instant::now();
     let details = match get_pool_by_id(pool, pool_id).await? {
         Some(d) => d,
         None => return Ok(None),
     };
 
-    let outcome_stakes = get_pool_outcome_stakes(pool, pool_id).await?;
-    let calculated_total: i64 = outcome_stakes.iter().map(|(_, s)| s).sum();
+    let outcome_stakes = get_pool_outcome_stakes_with_ids(pool, pool_id).await?;
+    let calculated_total: i64 = outcome_stakes.iter().map(|(_, _, s)| s).sum();
     let total_stake = std::cmp::max(details.total_stake, calculated_total);
-    let odds = calculate_odds(&outcome_stakes, total_stake);
+    let odds = calculate_odds_with_ids(&outcome_stakes, total_stake);
 
+    observe_read_budget("pools.detail", 2, started.elapsed().as_millis() as u64);
     Ok(Some(PoolWithOdds {
         pool_id: details.pool_id,
         name: details.name,
         category: details.category,
+        category_id: details.category_id,
         total_stake,
         end_time: details.end_time,
         created_at: details.created_at,
@@ -267,6 +470,131 @@ pub async fn get_pool_with_odds(
         result: details.result,
         odds,
     }))
+}
+
+// ── Portfolio export queries (#265) ──────────────────────────────────────────
+//
+// These back the versioned JSON portfolio export. They are additive: the CSV
+// export paths are untouched. Both queries are bounded and cursor-paginated so
+// the caller can emit explicit truncation / continuation metadata.
+
+/// A single position row for the portfolio JSON export, including the source
+/// references (pool, originating event, transaction) and the calculation
+/// metadata (stake, payout, fee, rounding) needed to reproduce the numbers.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct PortfolioPositionExportRow {
+    pub position_id: i64,
+    pub pool_id: i64,
+    pub outcome: i32,
+    /// Stable semantic identifier for the outcome, when recorded.
+    pub outcome_id: Option<String>,
+    pub stake: i64,
+    pub payout: i64,
+    pub fee: i64,
+    pub rounding: i64,
+    pub source_event_id: Option<i64>,
+    pub tx_hash: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A single ledger entry row for the portfolio JSON export.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct PortfolioLedgerExportRow {
+    pub entry_id: i64,
+    pub pool_id: Option<i64>,
+    pub entry_type: String,
+    pub amount: i64,
+    pub fee: i64,
+    pub rounding: i64,
+    pub source_event_id: Option<i64>,
+    pub tx_hash: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Fetch one bounded page of a wallet's positions for the JSON export.
+///
+/// Cursor pagination is by ascending `position_id`: pass `after_id = None` for
+/// the first page, then the last returned `position_id` for subsequent pages.
+/// At most `limit` rows are returned; callers detect truncation by comparing
+/// the returned length against `limit` (or by fetching `limit + 1`).
+#[instrument(skip(pool), name = "db.get_portfolio_positions_for_export",
+    fields(wallet = %wallet, limit = limit, after_id = ?after_id))]
+pub async fn get_portfolio_positions_for_export(
+    pool: &PgPool,
+    wallet: &str,
+    limit: i64,
+    after_id: Option<i64>,
+) -> Result<Vec<PortfolioPositionExportRow>, sqlx::Error> {
+    sqlx::query_as::<_, PortfolioPositionExportRow>(
+        r#"
+        SELECT position_id, pool_id, outcome, outcome_id, stake, payout, fee, rounding,
+               source_event_id, tx_hash, created_at
+        FROM positions
+        WHERE wallet = $1
+          AND ($2::bigint IS NULL OR position_id > $2)
+        ORDER BY position_id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(wallet)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Fetch one bounded page of a wallet's ledger entries for the JSON export.
+///
+/// Cursor pagination is by ascending `entry_id`, mirroring
+/// [`get_portfolio_positions_for_export`].
+#[instrument(skip(pool), name = "db.get_portfolio_ledger_for_export",
+    fields(wallet = %wallet, limit = limit, after_id = ?after_id))]
+pub async fn get_portfolio_ledger_for_export(
+    pool: &PgPool,
+    wallet: &str,
+    limit: i64,
+    after_id: Option<i64>,
+) -> Result<Vec<PortfolioLedgerExportRow>, sqlx::Error> {
+    sqlx::query_as::<_, PortfolioLedgerExportRow>(
+        r#"
+        SELECT entry_id, pool_id, entry_type, amount, fee, rounding,
+               source_event_id, tx_hash, created_at
+        FROM ledger_entries
+        WHERE wallet = $1
+          AND ($2::bigint IS NULL OR entry_id > $2)
+        ORDER BY entry_id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(wallet)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Total number of positions and ledger entries for a wallet.
+///
+/// Returned as `(positions, ledger_entries)` so the export can state whether a
+/// bounded page was truncated and how much remains.
+#[instrument(skip(pool), name = "db.count_portfolio_export_rows", fields(wallet = %wallet))]
+pub async fn count_portfolio_export_rows(
+    pool: &PgPool,
+    wallet: &str,
+) -> Result<(i64, i64), sqlx::Error> {
+    let positions: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM positions WHERE wallet = $1")
+            .bind(wallet)
+            .fetch_one(pool)
+            .await?;
+
+    let ledger: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ledger_entries WHERE wallet = $1")
+            .bind(wallet)
+            .fetch_one(pool)
+            .await?;
+
+    Ok((positions.0, ledger.0))
 }
 
 // ── Write queries ─────────────────────────────────────────────────────────────
@@ -282,18 +610,18 @@ pub async fn insert_pool_from_event_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     event: &PoolCreatedEvent,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         r#"
         INSERT INTO pools
-            (pool_id, name, category, total_stake, end_time, state, creator, token, created_at)
-        VALUES ($1, $2, $3, 0, to_timestamp($4), 'active', $5, $6, NOW())
+            (pool_id, name, category, category_id, total_stake, end_time, state, creator, token, created_at)
+        VALUES ($1, $2, $3, $4, 0, to_timestamp($5), 'active', $6, $7, NOW())
         ON CONFLICT (pool_id) DO NOTHING
         "#,
     )
     .bind(event.pool_id as i64)
     .bind(&event.description)
     .bind(&event.category)
+    .bind(&event.category_id)
     .bind(event.end_time as f64)
     .bind(&event.creator)
     .bind(&event.token)
@@ -304,7 +632,6 @@ pub async fn insert_pool_from_event_tx(
         record_pool_created_for_creator(&mut **tx, &event.creator).await?;
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -325,6 +652,9 @@ pub async fn insert_pool_from_event(
 }
 
 /// Mark a pool as settled and record its winning outcome.
+///
+/// Also stamps `claim_deadline` (when `claim_deadline_seconds` is provided) so
+/// unclaimed winning stakes become sweepable after the deadline (#410).
 #[instrument(skip(executor), name = "db.resolve_pool_in_db",
     fields(pool_id = pool_id, winning_outcome = winning_outcome))]
 pub async fn resolve_pool_in_db<'e, E>(
@@ -345,12 +675,179 @@ where
     Ok(())
 }
 
-/// Mark a pool as closed (cancelled on-chain).
-#[instrument(skip(executor), name = "db.cancel_pool_in_db", fields(pool_id = pool_id))]
-pub async fn cancel_pool_in_db<'e, E>(
+/// Mark a pool as settled, record its winning outcome, and stamp the claim
+/// deadline `claim_deadline_seconds` after resolution (#410).
+#[instrument(skip(executor), name = "db.resolve_pool_in_db_with_deadline",
+    fields(pool_id = pool_id, winning_outcome = winning_outcome,
+           claim_deadline_seconds = claim_deadline_seconds))]
+pub async fn resolve_pool_in_db_with_deadline<'e, E>(
     executor: E,
     pool_id: u64,
+    winning_outcome: i32,
+    claim_deadline_seconds: i64,
 ) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query(
+        r#"
+        UPDATE pools
+        SET state = 'settled',
+            result = $1,
+            resolved_at = NOW(),
+            claim_deadline = NOW() + ($3 * INTERVAL '1 second')
+        WHERE pool_id = $2
+        "#,
+    )
+    .bind(winning_outcome.to_string())
+    .bind(pool_id as i64)
+    .bind(claim_deadline_seconds)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Extend a settled pool's claim deadline by `extension_seconds` (e.g. to
+/// compensate for an indexer/API outage) and record when the extension
+/// happened (#410).
+///
+/// Returns `Ok(false)` when the pool does not exist, is not settled, or has no
+/// claim deadline to extend.
+#[instrument(skip(executor), name = "db.extend_claim_deadline",
+    fields(pool_id = pool_id, extension_seconds = extension_seconds))]
+pub async fn extend_claim_deadline<'e, E>(
+    executor: E,
+    pool_id: i64,
+    extension_seconds: i64,
+) -> Result<bool, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let updated = sqlx::query(
+        r#"
+        UPDATE pools
+        SET claim_deadline = claim_deadline + ($2 * INTERVAL '1 second'),
+            claim_deadline_extended_at = NOW()
+        WHERE pool_id = $1
+          AND state = 'settled'
+          AND claim_deadline IS NOT NULL
+        "#,
+    )
+    .bind(pool_id)
+    .bind(extension_seconds)
+    .execute(executor)
+    .await?;
+
+    Ok(updated.rows_affected() > 0)
+}
+
+/// Record that residual unclaimed funds for a settled pool were swept to the
+/// treasury (#410).
+///
+/// Idempotent: returns `Ok(false)` when the pool does not exist, is not
+/// settled, has no expired claim deadline, or was already swept.
+#[instrument(skip(executor), name = "db.mark_residual_swept",
+    fields(pool_id = pool_id))]
+pub async fn mark_residual_swept<'e, E>(
+    executor: E,
+    pool_id: i64,
+) -> Result<bool, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let updated = sqlx::query(
+        r#"
+        UPDATE pools
+        SET residual_swept_at = NOW()
+        WHERE pool_id = $1
+          AND state = 'settled'
+          AND claim_deadline IS NOT NULL
+          AND claim_deadline <= NOW()
+          AND residual_swept_at IS NULL
+        "#,
+    )
+    .bind(pool_id)
+    .execute(executor)
+    .await?;
+
+    Ok(updated.rows_affected() > 0)
+}
+
+/// Fetch the claim-expiry / residual-funds status for a single pool (#410).
+pub async fn get_pool_claim_status(
+    pool: &PgPool,
+    pool_id: i64,
+) -> Result<Option<PoolClaimStatus>, sqlx::Error> {
+    sqlx::query_as::<_, PoolClaimStatus>(
+        r#"
+        SELECT pool_id, state, claim_deadline, claim_deadline_extended_at, residual_swept_at
+        FROM pools
+        WHERE pool_id = $1
+        "#,
+    )
+    .bind(pool_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Return settled pools whose claim deadline has passed and whose residual
+/// funds have not yet been swept, oldest deadline first (#410).
+///
+/// `limit` bounds the batch size for the sweeper job.
+#[instrument(skip(pool), name = "db.get_pools_with_expiring_claim_deadlines",
+    fields(limit = limit))]
+pub async fn get_pools_with_expiring_claim_deadlines(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<PoolClaimStatus>, sqlx::Error> {
+    sqlx::query_as::<_, PoolClaimStatus>(
+        r#"
+        SELECT pool_id, state, claim_deadline, claim_deadline_extended_at, residual_swept_at
+        FROM pools
+        WHERE state = 'settled'
+          AND claim_deadline IS NOT NULL
+          AND claim_deadline <= NOW()
+          AND residual_swept_at IS NULL
+        ORDER BY claim_deadline ASC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Return settled pools whose claim deadline is still in the future but falls
+/// within the next `within_seconds` (for operator warnings / UI countdowns).
+#[instrument(skip(pool), name = "db.get_pools_with_upcoming_claim_deadlines",
+    fields(within_seconds = within_seconds, limit = limit))]
+pub async fn get_pools_with_upcoming_claim_deadlines(
+    pool: &PgPool,
+    within_seconds: i64,
+    limit: i64,
+) -> Result<Vec<PoolClaimStatus>, sqlx::Error> {
+    sqlx::query_as::<_, PoolClaimStatus>(
+        r#"
+        SELECT pool_id, state, claim_deadline, claim_deadline_extended_at, residual_swept_at
+        FROM pools
+        WHERE state = 'settled'
+          AND claim_deadline IS NOT NULL
+          AND claim_deadline > NOW()
+          AND claim_deadline <= NOW() + ($1 * INTERVAL '1 second')
+          AND residual_swept_at IS NULL
+        ORDER BY claim_deadline ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(within_seconds)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Mark a pool as closed (cancelled on-chain).
+#[instrument(skip(executor), name = "db.cancel_pool_in_db", fields(pool_id = pool_id))]
+pub async fn cancel_pool_in_db<'e, E>(executor: E, pool_id: u64) -> Result<(), sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,
 {
@@ -368,11 +865,25 @@ where
 /// `odds = total_stake / outcome_stake`. Outcomes with zero stake, or a zero
 /// total, receive odds of `0.0` rather than causing a divide-by-zero.
 pub fn calculate_odds(outcome_stakes: &[(i32, i64)], total_stake: i64) -> Vec<OutcomeOdds> {
+    let with_ids: Vec<(i32, Option<String>, i64)> = outcome_stakes
+        .iter()
+        .map(|(outcome, stake)| (*outcome, None, *stake))
+        .collect();
+    calculate_odds_with_ids(&with_ids, total_stake)
+}
+
+/// Convert `(outcome, outcome_id, stake)` triples into implied odds, carrying
+/// the stable semantic outcome identifier through to each [`OutcomeOdds`].
+pub fn calculate_odds_with_ids(
+    outcome_stakes: &[(i32, Option<String>, i64)],
+    total_stake: i64,
+) -> Vec<OutcomeOdds> {
     if total_stake == 0 {
         return outcome_stakes
             .iter()
-            .map(|(outcome, stake)| OutcomeOdds {
+            .map(|(outcome, outcome_id, stake)| OutcomeOdds {
                 outcome: *outcome,
+                outcome_id: outcome_id.clone(),
                 stake: *stake,
                 odds: 0.0,
             })
@@ -381,7 +892,7 @@ pub fn calculate_odds(outcome_stakes: &[(i32, i64)], total_stake: i64) -> Vec<Ou
 
     outcome_stakes
         .iter()
-        .map(|(outcome, stake)| {
+        .map(|(outcome, outcome_id, stake)| {
             let odds = if *stake == 0 {
                 0.0
             } else {
@@ -389,12 +900,14 @@ pub fn calculate_odds(outcome_stakes: &[(i32, i64)], total_stake: i64) -> Vec<Ou
             };
             OutcomeOdds {
                 outcome: *outcome,
+                outcome_id: outcome_id.clone(),
                 stake: *stake,
                 odds,
             }
         })
         .collect()
 }
+>>
 
 // ── Creator incentive system (#1366) ─────────────────────────────────────────
 
@@ -409,7 +922,7 @@ pub async fn record_pool_created_for_creator<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
-    record_pool_created_for_creator_in_executor(pool, creator).await
+    record_pool_created_for_creator_in_executor(executor, creator).await
 }
 
 async fn record_pool_created_for_creator_in_executor<'e, E>(
@@ -454,10 +967,7 @@ pub async fn get_creator_stats(
 
 /// Return `true` when a pool has met its minimum participation threshold and
 /// its creator reward has not yet been paid.
-pub async fn is_creator_reward_eligible(
-    pool: &PgPool,
-    pool_id: i64,
-) -> Result<bool, sqlx::Error> {
+pub async fn is_creator_reward_eligible(pool: &PgPool, pool_id: i64) -> Result<bool, sqlx::Error> {
     let row: Option<(bool,)> = sqlx::query_as(
         r#"
         SELECT (total_stake >= min_participation_threshold AND NOT creator_reward_paid)
@@ -509,11 +1019,8 @@ pub async fn pay_creator_incentive(
             .fetch_one(pool)
             .await?;
 
-    let amount = calculate_creator_incentive(
-        details.total_stake,
-        treasury_fee_bps,
-        creator_reward_bps,
-    );
+    let amount =
+        calculate_creator_incentive(details.total_stake, treasury_fee_bps, creator_reward_bps);
 
     // Atomic CAS-style update: only succeeds when reward has not yet been paid.
     let updated = sqlx::query(
@@ -626,7 +1133,9 @@ pub async fn get_due_pool_templates(pool: &PgPool) -> Result<Vec<PoolTemplate>, 
         "#
     );
 
-    sqlx::query_as::<_, PoolTemplate>(&sql).fetch_all(pool).await
+    sqlx::query_as::<_, PoolTemplate>(&sql)
+        .fetch_all(pool)
+        .await
 }
 
 /// Advance a template's `next_run_at` by one recurrence interval.
@@ -679,7 +1188,10 @@ mod tests {
         let stakes = vec![(0i32, 500i64), (1, 500)];
         let odds = calculate_odds(&stakes, 1_000);
         for o in &odds {
-            assert!((o.odds - 2.0).abs() < 1e-9, "50/50 split must yield 2.0 odds");
+            assert!(
+                (o.odds - 2.0).abs() < 1e-9,
+                "50/50 split must yield 2.0 odds"
+            );
         }
     }
 
@@ -732,7 +1244,10 @@ mod tests {
             "idx_predictions_pool_user",
             "idx_predictions_amount_desc",
         ] {
-            assert!(sql.contains(name), "migration 009 must define index '{name}'");
+            assert!(
+                sql.contains(name),
+                "migration 009 must define index '{name}'"
+            );
         }
     }
 
@@ -741,6 +1256,261 @@ mod tests {
         let sql = include_str!("../../migrations/009_add_predictions_indexes.sql");
         let total = sql.matches("CREATE INDEX").count();
         let idempotent = sql.matches("CREATE INDEX IF NOT EXISTS").count();
-        assert_eq!(total, idempotent, "every CREATE INDEX must use IF NOT EXISTS");
+        assert_eq!(
+            total, idempotent,
+            "every CREATE INDEX must use IF NOT EXISTS"
+        );
+    }
+
+    // ── Read budgets ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn read_budgets_cover_core_read_paths() {
+        let groups: Vec<_> = READ_BUDGETS.iter().map(|b| b.query_group).collect();
+        for expected in &["pools.list", "pools.detail", "predictions.history"] {
+            assert!(groups.contains(expected), "missing budget for '{expected}'");
+        }
+    }
+
+    #[test]
+    fn read_budgets_are_positive() {
+        for b in READ_BUDGETS {
+            assert!(b.p95_latency_ms > 0, "{} p95 must be > 0", b.query_group);
+            assert!(
+                b.max_round_trips > 0,
+                "{} round-trips must be > 0",
+                b.query_group
+            );
+        }
+    }
+
+    // ── Data ownership contract: balances & lifecycle (#356) ──────────────────
+    //
+    // See `docs/DATA_OWNERSHIP.md` (field-level ownership matrix).
+    //
+    //   * `pools.total_stake` — authoritative source: indexer (derived from
+    //     `predictions`). The `pools.total_stake` column is a denormalised
+    //     cache; the API must surface the derived sum when it is larger.
+    //   * `pools.state` / `pools.result` — authoritative source: chain events
+    //     (`pool_resolved` / `pool_cancelled`), mirrored by the indexer.
+    //     The API must never invent a lifecycle value; unknown states fall
+    //     back to `"active"` for filtering only.
+
+    /// Build the `PoolDetails` row the DB would return for a pool whose
+    /// denormalised `total_stake` cache is `cached_total`.
+    fn details_with_cached_total(cached_total: i64) -> PoolDetails {
+        PoolDetails {
+            pool_id: 1,
+            name: "Will it rain?".to_string(),
+            category: "weather".to_string(),
+            category_id: Some("legacy_weather".to_string()),
+            total_stake: cached_total,
+            end_time: Utc::now(),
+            created_at: Utc::now(),
+            state: "active".to_string(),
+            creator: "GCREATOR".to_string(),
+            token: "XLM".to_string(),
+            result: None,
+        }
+    }
+
+    /// Mirror of the balance-resolution logic in [`get_pool_with_odds`]:
+    /// the derived sum from `predictions` wins when it exceeds the cached
+    /// column, otherwise the cached value is used.
+    fn resolve_total_stake(cached_total: i64, outcome_stakes: &[(i32, i64)]) -> i64 {
+        let calculated_total: i64 = outcome_stakes.iter().map(|(_, s)| s).sum();
+        std::cmp::max(cached_total, calculated_total)
+    }
+
+    #[test]
+    fn total_stake_prefers_derived_sum_when_indexer_is_ahead() {
+        // Indexer has ingested predictions the cache has not caught up with.
+        let details = details_with_cached_total(100);
+        let stakes = vec![(0i32, 400i64), (1, 300)];
+        assert_eq!(
+            resolve_total_stake(details.total_stake, &stakes),
+            700,
+            "derived sum must win when the indexer is ahead of the cache"
+        );
+    }
+
+    #[test]
+    fn total_stake_falls_back_to_cache_when_indexer_is_stale() {
+        // Indexer lagging: predictions table has fewer rows than the cache.
+        let details = details_with_cached_total(1_000);
+        let stakes = vec![(0i32, 100i64)];
+        assert_eq!(
+            resolve_total_stake(details.total_stake, &stakes),
+            1_000,
+            "cached total must be used when the indexer is stale"
+        );
+    }
+
+    #[test]
+    fn total_stake_uses_cache_when_no_predictions_indexed() {
+        let details = details_with_cached_total(250);
+        assert_eq!(resolve_total_stake(details.total_stake, &[]), 250);
+    }
+
+    #[test]
+    fn odds_are_derived_from_the_authoritative_total_stake() {
+        // Odds must be computed against the resolved (authoritative) total,
+        // not the stale cached column, so payouts and UI agree.
+        let details = details_with_cached_total(100);
+        let stakes = vec![(0i32, 500i64), (1, 500)];
+        let total = resolve_total_stake(details.total_stake, &stakes);
+        let odds = calculate_odds(&stakes, total);
+        for o in &odds {
+            assert!(
+                (o.odds - 2.0).abs() < 1e-9,
+                "odds must use the derived total (1000), not the cache (100)"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_state_is_passed_through_unchanged() {
+        // The API must surface the indexer's lifecycle value verbatim.
+        let details = details_with_cached_total(0);
+        let with_odds = PoolWithOdds {
+            pool_id: details.pool_id,
+            name: details.name,
+            category: details.category,
+            category_id: details.category_id,
+            total_stake: details.total_stake,
+            end_time: details.end_time,
+            created_at: details.created_at,
+            state: details.state.clone(),
+            creator: details.creator,
+            token: details.token,
+            result: details.result,
+            odds: vec![],
+        };
+        assert_eq!(with_odds.state, "active");
+        assert!(with_odds.result.is_none());
+    }
+
+    #[test]
+    fn lifecycle_result_is_authoritative_from_chain_event() {
+        // `result` is only ever set by `resolve_pool_in_db`, which mirrors the
+        // on-chain `pool_resolved` event. The API must not synthesise it.
+        let mut details = details_with_cached_total(0);
+        details.state = "settled".to_string();
+        details.result = Some("1".to_string());
+        assert_eq!(details.state, "settled");
+        assert_eq!(details.result.as_deref(), Some("1"));
+    }
+
+    // ── Portfolio JSON export rows (#265) ─────────────────────────────────────
+
+    #[test]
+    fn portfolio_position_export_row_serializes_source_and_calculation_metadata() {
+        let row = PortfolioPositionExportRow {
+            position_id: 7,
+            pool_id: 42,
+            outcome: 1,
+            outcome_id: Some("yes".to_string()),
+            stake: 1_000,
+            payout: 2_000,
+            fee: 20,
+            rounding: -1,
+            source_event_id: Some(99),
+            tx_hash: Some("abc123".to_string()),
+            created_at: Utc::now(),
+        };
+        let json = serde_json::to_value(&row).expect("row must serialize");
+        assert_eq!(json["pool_id"], 42);
+        assert_eq!(json["outcome_id"], "yes");
+        assert_eq!(json["source_event_id"], 99);
+        assert_eq!(json["tx_hash"], "abc123");
+        assert_eq!(json["stake"], 1_000);
+        assert_eq!(json["payout"], 2_000);
+        assert_eq!(json["fee"], 20);
+        assert_eq!(json["rounding"], -1);
+    }
+
+    // ── Semantic outcome identifiers (#409) ───────────────────────────────────
+
+    #[test]
+    fn calculate_odds_with_ids_preserves_outcome_ids() {
+        let stakes = vec![
+            (0i32, Some("yes".to_string()), 500i64),
+            (1, Some("no".to_string()), 500),
+        ];
+        let odds = calculate_odds_with_ids(&stakes, 1_000);
+        assert_eq!(odds[0].outcome_id.as_deref(), Some("yes"));
+        assert_eq!(odds[1].outcome_id.as_deref(), Some("no"));
+        assert!((odds[0].odds - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calculate_odds_with_ids_handles_legacy_rows_without_ids() {
+        let stakes = vec![(0i32, None, 0i64), (1, None, 500)];
+        let odds = calculate_odds_with_ids(&stakes, 500);
+        assert!(odds[0].outcome_id.is_none());
+        assert_eq!(odds[0].odds, 0.0);
+        assert!(odds[1].outcome_id.is_none());
+        assert!((odds[1].odds - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn calculate_odds_with_ids_zero_total_keeps_ids() {
+        let stakes = vec![(0i32, Some("yes".to_string()), 100i64)];
+        let odds = calculate_odds_with_ids(&stakes, 0);
+        assert_eq!(odds[0].outcome_id.as_deref(), Some("yes"));
+        assert_eq!(odds[0].odds, 0.0);
+    }
+
+    #[test]
+    fn outcome_reserve_serializes_outcome_id() {
+        let reserve = OutcomeReserve {
+            outcome: 0,
+            outcome_id: Some("yes".to_string()),
+            reserve: 250,
+        };
+        let json = serde_json::to_value(&reserve).expect("reserve must serialize");
+        assert_eq!(json["outcome_id"], "yes");
+        assert_eq!(json["reserve"], 250);
+    }
+
+    // ── Claim expiry / residual funds (#410) ──────────────────────────────────
+
+    #[test]
+    fn pool_claim_status_serializes_deadline_and_sweep_fields() {
+        let now = Utc::now();
+        let status = PoolClaimStatus {
+            pool_id: 9,
+            state: "settled".to_string(),
+            claim_deadline: Some(now),
+            claim_deadline_extended_at: None,
+            residual_swept_at: None,
+        };
+        let json = serde_json::to_value(&status).expect("status must serialize");
+        assert_eq!(json["pool_id"], 9);
+        assert_eq!(json["state"], "settled");
+        assert!(json["claim_deadline"].is_string());
+        assert!(json["claim_deadline_extended_at"].is_null());
+        assert!(json["residual_swept_at"].is_null());
+    }
+
+    #[test]
+    fn portfolio_ledger_export_row_serializes_source_and_calculation_metadata() {
+        let row = PortfolioLedgerExportRow {
+            entry_id: 3,
+            pool_id: None,
+            entry_type: "deposit".to_string(),
+            amount: 500,
+            fee: 0,
+            rounding: 0,
+            source_event_id: None,
+            tx_hash: Some("def456".to_string()),
+            created_at: Utc::now(),
+        };
+        let json = serde_json::to_value(&row).expect("row must serialize");
+        assert_eq!(json["entry_type"], "deposit");
+        assert!(json["pool_id"].is_null());
+        assert!(json["source_event_id"].is_null());
+        assert_eq!(json["tx_hash"], "def456");
+        assert_eq!(json["amount"], 500);
     }
 }

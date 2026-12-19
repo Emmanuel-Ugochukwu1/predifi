@@ -1,9 +1,8 @@
--- Baseline schema for PrediFi backend release v0.2.0
--- Generated from the migrations listed in manifest.json; do not edit by hand.
 --
 -- PostgreSQL database dump
 --
 
+\restrict Z5Zgl49Sf46cdWAy3MmFTomABho7cs9pN2ZYrN0VZJcGQkaaCvix7coneeLFTF8
 
 -- Dumped from database version 17.12 (Debian 17.12-0+deb13u1)
 -- Dumped by pg_dump version 17.12 (Debian 17.12-0+deb13u1)
@@ -11,6 +10,7 @@
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -176,6 +176,10 @@ CREATE TABLE public.pools (
     token text DEFAULT ''::text NOT NULL,
     result text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    outcome_id text,
+    claim_deadline timestamp with time zone,
+    claim_deadline_extended_at timestamp with time zone,
+    residual_swept_at timestamp with time zone,
     creator_reward_bps integer DEFAULT 500 NOT NULL,
     min_participation_threshold bigint DEFAULT 0 NOT NULL,
     creator_reward_paid boolean DEFAULT false NOT NULL,
@@ -195,7 +199,8 @@ CREATE TABLE public.predictions (
     user_address character varying(56) NOT NULL,
     outcome integer NOT NULL,
     amount numeric(32,7) DEFAULT 0 NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    outcome_id text
 );
 
 
@@ -401,6 +406,14 @@ ALTER TABLE ONLY public.stats
 
 
 --
+-- Name: predictions uq_predictions_pool_outcome_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.predictions
+    ADD CONSTRAINT uq_predictions_pool_outcome_id UNIQUE (pool_id, outcome_id);
+
+
+--
 -- Name: idx_pool_templates_creator; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -419,6 +432,13 @@ CREATE INDEX idx_pool_templates_due ON public.pool_templates USING btree (next_r
 --
 
 CREATE INDEX idx_pools_category ON public.pools USING btree (category);
+
+
+--
+-- Name: idx_pools_claim_deadline; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_pools_claim_deadline ON public.pools USING btree (claim_deadline);
 
 
 --
@@ -468,6 +488,13 @@ CREATE INDEX idx_pools_state_category ON public.pools USING btree (state, catego
 --
 
 CREATE INDEX idx_pools_total_stake ON public.pools USING btree (total_stake DESC);
+
+
+--
+-- Name: idx_predictions_outcome_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_predictions_outcome_id ON public.predictions USING btree (outcome_id);
 
 
 --
@@ -560,4 +587,5 @@ ALTER TABLE ONLY public.stats
 -- PostgreSQL database dump complete
 --
 
+\unrestrict Z5Zgl49Sf46cdWAy3MmFTomABho7cs9pN2ZYrN0VZJcGQkaaCvix7coneeLFTF8
 

@@ -85,6 +85,46 @@ use crate::{
 /// Maximum protocol fee in basis points (10%).
 pub const MAX_FEE_BPS: u32 = 1_000;
 
+/// Per-market revenue attribution record.
+///
+/// Tracks the protocol fee and referral allocation accrued for a single
+/// originating pool, plus any creator-bond forfeits credited to the treasury
+/// for that pool. Refunded creator bonds are deliberately excluded from these
+/// totals so that revenue views reconcile against actual token movements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[soroban_sdk::contracttype]
+pub struct MarketRevenue {
+    /// Pool identifier this revenue is attributed to.
+    pub pool_id: u64,
+    /// Protocol fees accrued from pool creation and winning claims.
+    pub protocol_fees: i128,
+    /// Referral allocations accrued for this pool.
+    pub referral_allocations: i128,
+    /// Creator-bond forfeits credited to the treasury for this pool.
+    pub bond_forfeits: i128,
+    /// Total revenue attributed to this pool (fees + referrals + forfeits).
+    pub total: i128,
+}
+
+/// Aggregate treasury accounting snapshot used to reconcile attributed
+/// per-market revenue against actual token movements and withdrawals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[soroban_sdk::contracttype]
+pub struct TreasuryAccounting {
+    /// Sum of all per-market protocol fees.
+    pub total_protocol_fees: i128,
+    /// Sum of all per-market referral allocations.
+    pub total_referral_allocations: i128,
+    /// Sum of all creator-bond forfeits credited to the treasury.
+    pub total_bond_forfeits: i128,
+    /// Total revenue attributed across all markets.
+    pub total_attributed: i128,
+    /// Cumulative amount withdrawn from the treasury.
+    pub total_withdrawn: i128,
+    /// Attributed revenue not yet withdrawn (total_attributed - total_withdrawn).
+    pub unwithdrawn_revenue: i128,
+}
+
 /// Minimum delay (in ledgers) between proposing and activating a fee change.
 pub const MIN_FEE_CHANGE_DELAY_LEDGERS: u32 = 17_280; // ~1 day at 5s/ledger
 
@@ -247,6 +287,17 @@ impl PredifiContract {
 
         Self::exit_reentrancy_guard(&env);
 
+        // Track cumulative withdrawals for reconciliation against attributed revenue.
+        let mut accounting = Self::get_treasury_accounting(&env);
+        accounting.total_withdrawn = accounting.total_withdrawn.saturating_add(amount);
+        accounting.unwithdrawn_revenue = accounting
+            .total_attributed
+            .saturating_sub(accounting.total_withdrawn);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryAccounting, &accounting);
+        Self::extend_instance(&env);
+
         // Emit audit event
         TreasuryWithdrawnEvent {
             admin: admin.clone(),
@@ -259,6 +310,170 @@ impl PredifiContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Record protocol fee revenue attributed to an originating pool.
+    ///
+    /// Called by pool creation and winning-claim paths so that every protocol
+    /// fee can be traced back to the market that generated it. Only positive
+    /// amounts are recorded; zero or negative values are ignored so that
+    /// refunds never inflate revenue totals.
+    pub fn record_market_protocol_fee(
+        env: Env,
+        pool_id: u64,
+        amount: i128,
+    ) -> Result<(), PredifiError> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let mut revenue = Self::get_market_revenue(&env, pool_id);
+        revenue.protocol_fees = revenue.protocol_fees.saturating_add(amount);
+        revenue.total = revenue
+            .protocol_fees
+            .saturating_add(revenue.referral_allocations)
+            .saturating_add(revenue.bond_forfeits);
+        env.storage()
+            .persistent()
+            .set(&DataKey::MarketRevenue(pool_id), &revenue);
+        Self::extend_persistent(&env, &DataKey::MarketRevenue(pool_id));
+
+        let mut accounting = Self::get_treasury_accounting(&env);
+        accounting.total_protocol_fees = accounting.total_protocol_fees.saturating_add(amount);
+        accounting.total_attributed = accounting.total_attributed.saturating_add(amount);
+        accounting.unwithdrawn_revenue = accounting
+            .total_attributed
+            .saturating_sub(accounting.total_withdrawn);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryAccounting, &accounting);
+        Self::extend_instance(&env);
+
+        Ok(())
+    }
+
+    /// Record referral allocation revenue attributed to an originating pool.
+    ///
+    /// Only positive amounts are recorded; refunds are excluded from revenue.
+    pub fn record_market_referral_allocation(
+        env: Env,
+        pool_id: u64,
+        amount: i128,
+    ) -> Result<(), PredifiError> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let mut revenue = Self::get_market_revenue(&env, pool_id);
+        revenue.referral_allocations = revenue.referral_allocations.saturating_add(amount);
+        revenue.total = revenue
+            .protocol_fees
+            .saturating_add(revenue.referral_allocations)
+            .saturating_add(revenue.bond_forfeits);
+        env.storage()
+            .persistent()
+            .set(&DataKey::MarketRevenue(pool_id), &revenue);
+        Self::extend_persistent(&env, &DataKey::MarketRevenue(pool_id));
+
+        let mut accounting = Self::get_treasury_accounting(&env);
+        accounting.total_referral_allocations =
+            accounting.total_referral_allocations.saturating_add(amount);
+        accounting.total_attributed = accounting.total_attributed.saturating_add(amount);
+        accounting.unwithdrawn_revenue = accounting
+            .total_attributed
+            .saturating_sub(accounting.total_withdrawn);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryAccounting, &accounting);
+        Self::extend_instance(&env);
+
+        Ok(())
+    }
+
+    /// Settle a creator bond for a market.
+    ///
+    /// * `forfeit == true` — the bond is forfeited to the treasury and credited
+    ///   to the originating market's revenue.
+    /// * `forfeit == false` — the bond is refunded to the creator and is
+    ///   explicitly excluded from revenue totals.
+    ///
+    /// Only positive amounts are processed; zero or negative values are
+    /// rejected with `InvalidAmount`.
+    pub fn settle_creator_bond(
+        env: Env,
+        pool_id: u64,
+        amount: i128,
+        forfeit: bool,
+    ) -> Result<(), PredifiError> {
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if !forfeit {
+            // Refunds are not revenue; nothing to attribute.
+            return Ok(());
+        }
+        let mut revenue = Self::get_market_revenue(&env, pool_id);
+        revenue.bond_forfeits = revenue.bond_forfeits.saturating_add(amount);
+        revenue.total = revenue
+            .protocol_fees
+            .saturating_add(revenue.referral_allocations)
+            .saturating_add(revenue.bond_forfeits);
+        env.storage()
+            .persistent()
+            .set(&DataKey::MarketRevenue(pool_id), &revenue);
+        Self::extend_persistent(&env, &DataKey::MarketRevenue(pool_id));
+
+        let mut accounting = Self::get_treasury_accounting(&env);
+        accounting.total_bond_forfeits = accounting.total_bond_forfeits.saturating_add(amount);
+        accounting.total_attributed = accounting.total_attributed.saturating_add(amount);
+        accounting.unwithdrawn_revenue = accounting
+            .total_attributed
+            .saturating_sub(accounting.total_withdrawn);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryAccounting, &accounting);
+        Self::extend_instance(&env);
+
+        Ok(())
+    }
+
+    /// Return the per-market revenue attribution view for a pool.
+    ///
+    /// Returns a zeroed record when no revenue has been attributed yet.
+    pub fn get_market_revenue(env: &Env, pool_id: u64) -> MarketRevenue {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MarketRevenue(pool_id))
+            .unwrap_or(MarketRevenue {
+                pool_id,
+                protocol_fees: 0,
+                referral_allocations: 0,
+                bond_forfeits: 0,
+                total: 0,
+            })
+    }
+
+    /// Public query for the per-market revenue attribution view.
+    pub fn market_revenue(env: Env, pool_id: u64) -> MarketRevenue {
+        Self::get_market_revenue(&env, pool_id)
+    }
+
+    /// Return the aggregate treasury accounting snapshot.
+    pub fn get_treasury_accounting(env: &Env) -> TreasuryAccounting {
+        env.storage()
+            .instance()
+            .get(&DataKey::TreasuryAccounting)
+            .unwrap_or(TreasuryAccounting {
+                total_protocol_fees: 0,
+                total_referral_allocations: 0,
+                total_bond_forfeits: 0,
+                total_attributed: 0,
+                total_withdrawn: 0,
+                unwithdrawn_revenue: 0,
+            })
+    }
+
+    /// Public query for the aggregate treasury accounting snapshot.
+    pub fn treasury_accounting(env: Env) -> TreasuryAccounting {
+        Self::get_treasury_accounting(&env)
     }
 
     /// Emergency escape hatch: transfers any token balance held by this contract
@@ -300,5 +515,120 @@ impl PredifiContract {
         .publish(&env);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DataKey, PredifiContract, PredifiError};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Env};
+
+    fn setup() -> (Env, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(PredifiContract, ());
+        (env, contract_id)
+    }
+
+    #[test]
+    fn market_revenue_accumulates_fees_referrals_and_forfeits() {
+        let (env, contract_id) = setup();
+        env.as_contract(&contract_id, || {
+            PredifiContract::record_market_protocol_fee(env.clone(), 7, 100).unwrap();
+            PredifiContract::record_market_referral_allocation(env.clone(), 7, 25).unwrap();
+            PredifiContract::settle_creator_bond(env.clone(), 7, 50, true).unwrap();
+
+            let revenue = PredifiContract::get_market_revenue(&env, 7);
+            assert_eq!(revenue.protocol_fees, 100);
+            assert_eq!(revenue.referral_allocations, 25);
+            assert_eq!(revenue.bond_forfeits, 50);
+            assert_eq!(revenue.total, 175);
+
+            let accounting = PredifiContract::get_treasury_accounting(&env);
+            assert_eq!(accounting.total_protocol_fees, 100);
+            assert_eq!(accounting.total_referral_allocations, 25);
+            assert_eq!(accounting.total_bond_forfeits, 50);
+            assert_eq!(accounting.total_attributed, 175);
+            assert_eq!(accounting.unwithdrawn_revenue, 175);
+        });
+    }
+
+    #[test]
+    fn refunded_bond_is_excluded_from_revenue() {
+        let (env, contract_id) = setup();
+        env.as_contract(&contract_id, || {
+            PredifiContract::settle_creator_bond(env.clone(), 3, 200, false).unwrap();
+            let revenue = PredifiContract::get_market_revenue(&env, 3);
+            assert_eq!(revenue.bond_forfeits, 0);
+            assert_eq!(revenue.total, 0);
+
+            let accounting = PredifiContract::get_treasury_accounting(&env);
+            assert_eq!(accounting.total_bond_forfeits, 0);
+            assert_eq!(accounting.total_attributed, 0);
+        });
+    }
+
+    #[test]
+    fn non_positive_amounts_are_ignored_or_rejected() {
+        let (env, contract_id) = setup();
+        env.as_contract(&contract_id, || {
+            // Fees/referrals ignore non-positive values.
+            PredifiContract::record_market_protocol_fee(env.clone(), 1, 0).unwrap();
+            PredifiContract::record_market_protocol_fee(env.clone(), 1, -5).unwrap();
+            PredifiContract::record_market_referral_allocation(env.clone(), 1, -1).unwrap();
+            let revenue = PredifiContract::get_market_revenue(&env, 1);
+            assert_eq!(revenue.total, 0);
+
+            // Bond settlement rejects non-positive values.
+            assert_eq!(
+                PredifiContract::settle_creator_bond(env.clone(), 1, 0, true),
+                Err(PredifiError::InvalidAmount)
+            );
+            assert_eq!(
+                PredifiContract::settle_creator_bond(env.clone(), 1, -10, true),
+                Err(PredifiError::InvalidAmount)
+            );
+        });
+    }
+
+    #[test]
+    fn per_market_totals_reconcile_with_aggregate_accounting() {
+        let (env, contract_id) = setup();
+        env.as_contract(&contract_id, || {
+            PredifiContract::record_market_protocol_fee(env.clone(), 1, 10).unwrap();
+            PredifiContract::record_market_protocol_fee(env.clone(), 2, 20).unwrap();
+            PredifiContract::record_market_referral_allocation(env.clone(), 1, 5).unwrap();
+            PredifiContract::settle_creator_bond(env.clone(), 2, 30, true).unwrap();
+
+            let r1 = PredifiContract::get_market_revenue(&env, 1);
+            let r2 = PredifiContract::get_market_revenue(&env, 2);
+            let accounting = PredifiContract::get_treasury_accounting(&env);
+
+            assert_eq!(r1.total + r2.total, accounting.total_attributed);
+            assert_eq!(
+                r1.protocol_fees + r2.protocol_fees,
+                accounting.total_protocol_fees
+            );
+            assert_eq!(
+                r1.referral_allocations + r2.referral_allocations,
+                accounting.total_referral_allocations
+            );
+            assert_eq!(
+                r1.bond_forfeits + r2.bond_forfeits,
+                accounting.total_bond_forfeits
+            );
+        });
+    }
+
+    #[test]
+    fn unknown_market_returns_zeroed_view() {
+        let (env, contract_id) = setup();
+        env.as_contract(&contract_id, || {
+            let revenue = PredifiContract::get_market_revenue(&env, 999);
+            assert_eq!(revenue.pool_id, 999);
+            assert_eq!(revenue.total, 0);
+        });
     }
 }

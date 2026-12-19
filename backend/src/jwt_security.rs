@@ -6,9 +6,7 @@
 //! - Key version tracking to support secret rotation
 
 use crate::constants::JWT_ACCESS_TOKEN_EXPIRY_SECS;
-use crate::jwt::{
-    sign_jwt_with_type, verify_jwt_token_strict, JwtVerifyError,
-};
+use crate::jwt::{sign_jwt_with_token_version, verify_jwt_token_strict, JwtVerifyError};
 use crate::redis_cache::RedisCache;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,8 +35,21 @@ pub fn issue_token_pair(
     now_unix: u64,
     key_version: u64,
 ) -> Result<TokenPair, String> {
-    let access_token = sign_jwt_with_type(sub, secret, now_unix, "access", key_version)?;
-    let refresh_token = sign_jwt_with_type(sub, secret, now_unix, "refresh", key_version)?;
+    issue_token_pair_with_version(sub, secret, now_unix, key_version, 0)
+}
+
+/// Issue a fresh pair carrying the user's per-user token version (`tv`).
+pub fn issue_token_pair_with_version(
+    sub: &str,
+    secret: &str,
+    now_unix: u64,
+    key_version: u64,
+    token_version: u64,
+) -> Result<TokenPair, String> {
+    let access_token =
+        sign_jwt_with_token_version(sub, secret, now_unix, "access", key_version, token_version)?;
+    let refresh_token =
+        sign_jwt_with_token_version(sub, secret, now_unix, "refresh", key_version, token_version)?;
     Ok(TokenPair {
         access_token,
         refresh_token,
@@ -79,6 +90,46 @@ pub async fn rotate_refresh_token(
     }
 
     issue_token_pair(&claims.sub, secret, now_unix, current_key_version)
+        .map_err(JwtVerifyError::Decode)
+}
+
+/// Rotate a refresh token against the durable revocation store (#55).
+///
+/// * The presented token must not be revoked (per-jti or by user version).
+/// * Its jti is revoked in Postgres before a new pair is issued, so the old
+///   token fails on every replica.
+/// * If the jti was already revoked by a concurrent or earlier rotation, the
+///   token is being replayed. That signals theft, so every token of the user
+///   is revoked and the request fails.
+/// * Fails closed with `TokenStoreUnavailable` when the store is unreachable.
+pub async fn rotate_refresh_token_durable(
+    store: &crate::token_revocation::RevocationStore,
+    secret: &str,
+    refresh_token: &str,
+    current_key_version: u64,
+    now_unix: u64,
+) -> Result<TokenPair, JwtVerifyError> {
+    use crate::token_revocation::{RevocationReason, RevokeOutcome};
+
+    let claims = verify_jwt_token_strict(refresh_token, secret, "refresh", current_key_version)?;
+    let snapshot = store.ensure_not_revoked(&claims, now_unix).await?;
+
+    let token_version = match store
+        .revoke(&claims, RevocationReason::RefreshRotated, now_unix)
+        .await?
+    {
+        RevokeOutcome::Revoked => snapshot.token_version,
+        RevokeOutcome::EscalatedToUserWide { token_version } => token_version,
+        RevokeOutcome::AlreadyRevoked => {
+            tracing::warn!(user = %claims.sub, "refresh token reuse detected; revoking all sessions");
+            store
+                .revoke_all(&claims.sub, RevocationReason::RefreshReuseDetected, now_unix)
+                .await?;
+            return Err(JwtVerifyError::Revoked);
+        }
+    };
+
+    issue_token_pair_with_version(&claims.sub, secret, now_unix, current_key_version, token_version)
         .map_err(JwtVerifyError::Decode)
 }
 
@@ -183,7 +234,7 @@ mod tests {
 
     #[test]
     fn issue_token_pair_returns_distinct_typed_tokens() {
-        let pair = issue_token_pair("GABC123", TEST_SECRET, 1_800_000_000, 0).unwrap();
+        let pair = issue_token_pair(crate::jwt::TEST_WALLET, TEST_SECRET, 1_800_000_000, 0).unwrap();
         let access = verify_jwt_token(&pair.access_token, TEST_SECRET).unwrap();
         let refresh = verify_jwt_token(&pair.refresh_token, TEST_SECRET).unwrap();
         assert_eq!(access.token_type, "access");
@@ -196,7 +247,7 @@ mod tests {
     async fn rotate_refresh_token_fails_closed_without_redis() {
         let cache = RedisCache::disabled();
         let refresh =
-            sign_jwt_with_type("GABC123", TEST_SECRET, 1_800_000_000, "refresh", 0).unwrap();
+            sign_jwt_with_type(crate::jwt::TEST_WALLET, TEST_SECRET, 1_800_000_000, "refresh", 0).unwrap();
         let error = rotate_refresh_token(&cache, TEST_SECRET, &refresh, 0, 1_800_000_100)
             .await
             .expect_err("redis required");
@@ -207,7 +258,7 @@ mod tests {
     async fn rotate_refresh_token_rejects_access_token() {
         let cache = RedisCache::disabled();
         let access =
-            sign_jwt_with_type("GABC123", TEST_SECRET, 1_800_000_000, "access", 0).unwrap();
+            sign_jwt_with_type(crate::jwt::TEST_WALLET, TEST_SECRET, 1_800_000_000, "access", 0).unwrap();
         let error = rotate_refresh_token(&cache, TEST_SECRET, &access, 0, 1_800_000_100)
             .await
             .expect_err("access token");

@@ -58,6 +58,7 @@ struct StoredSession {
     key_version: u64,
     created_at: Instant,
     last_activity: Instant,
+    last_step_up_unix_ms: Option<u64>,
 }
 
 /// Audit event kinds for session activity.
@@ -175,6 +176,7 @@ impl SessionStore {
                     key_version,
                     created_at: now,
                     last_activity: now,
+                    last_step_up_unix_ms: None,
                 },
             );
             user_sessions.push_back(session_id.clone());
@@ -294,14 +296,17 @@ impl SessionStore {
 
     /// Explicit logout — destroy a single session.
     pub fn logout(&self, session_id: &str) -> bool {
-        if let Some(user) = self
+        // Extract the user address in a scoped binding so the `sessions`
+        // mutex guard is dropped before `destroy_session` re-locks it —
+        // holding the guard across the `if let` would self-deadlock.
+        let user = self
             .inner
             .sessions
             .lock()
             .expect("sessions")
             .get(session_id)
-            .map(|s| s.user_address.clone())
-        {
+            .map(|s| s.user_address.clone());
+        if let Some(user) = user {
             let ok = self.destroy_session(session_id);
             if ok {
                 self.log(
@@ -516,6 +521,7 @@ mod tests {
                     key_version: 0,
                     created_at: Instant::now(),
                     last_activity: Instant::now(),
+                    last_step_up_unix_ms: None,
                 },
             );
         }

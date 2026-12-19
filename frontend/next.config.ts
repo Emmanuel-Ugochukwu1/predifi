@@ -1,8 +1,20 @@
 import type { NextConfig } from "next";
+import { securityHeaders } from "./lib/securityHeaders";
+import { buildProvenance } from "./lib/buildProvenance";
 
 const nextConfig: NextConfig = {
+  // Pin build inputs and record provenance (git revision, lockfile hash,
+  // artifact digest) so a release can be traced to reviewed source.
+  generateBuildId: async () => buildProvenance.buildId,
+  env: {
+    NEXT_PUBLIC_BUILD_PROVENANCE: JSON.stringify(buildProvenance),
+  },
   async headers() {
     return [
+      {
+        source: "/:path*",
+        headers: securityHeaders(process.env.NODE_ENV === "production"),
+      },
       {
         // Build-time hashed assets — safe to cache forever
         source: "/_next/static/:path*",
@@ -27,10 +39,8 @@ const nextConfig: NextConfig = {
   },
   // Enable CSS minification and optimization in production
   compress: true,
-  // Optimize CSS loading
-  experimental: {
-    optimizeCss: true,
-  },
+  // Critters' optimizeCss emits inline onload handlers, which strict CSP blocks.
+  // Keep Next's normal external stylesheets instead.
   images: {
     // Allow Next.js to optimise SVG files served from the /public directory.
     // The Content-Security-Policy header set below mitigates the XSS risk that

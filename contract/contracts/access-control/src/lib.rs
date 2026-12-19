@@ -48,6 +48,33 @@
 // - Independent capabilities: Expiring roles coexist with permanent roles
 // - No escalation: Users with expiring roles cannot grant roles to others
 //
+// THRESHOLD MULTISIGNATURE CONTROL (#403)
+// ───────────────────────────────────────
+// High-impact administrative authority can be moved from a single admin key to
+// a reviewed threshold model. The primitives live here so that every protocol
+// contract can query them through the same access-control boundary.
+//
+// - `enroll_signer` / `revoke_signer`: enroll and remove signers of a
+//   threshold-controlled authority (Admin, Operator, Oracle, Moderator, User).
+// - `rotate_signer`: atomically replace a signer with a new address, preserving
+//   the signer set size and threshold.
+// - `set_threshold`: configure the number of approvals required (1..=signers).
+// - `set_emergency_recovery`: designate an emergency recovery authority that can
+//   restore a compromised signer set (and is itself subject to the threshold).
+// - `approve_action` / `is_action_approved`: collect approvals for an action id
+//   and check whether the configured threshold has been reached.
+// - `enable_threshold_control` / `disable_threshold_control`: switch the
+//   authority between legacy single-admin control and threshold control.
+//
+// Compatibility: while threshold control is disabled (the default), the legacy
+// single-admin path behaves exactly as before. Once enabled for an authority,
+// the legacy single-admin mutators (`assign_role`, `revoke_role`,
+// `assign_expiring_role`, `revoke_expiring_role`, `transfer_role`,
+// `revoke_all_roles`, `propose_new_admin`, `cancel_admin_transfer`) reject
+// single-key calls with `Unauthorized` so the threshold cannot be bypassed.
+// Admin handoff acceptance (`accept_admin_role`) remains available to the
+// nominee so a pending handoff can always be completed.
+//
 // HOW TO BOOTSTRAP THE ADMIN ROLE
 // ─────────────────────────────────
 // The access-control contract must be initialised exactly once before any
@@ -132,6 +159,8 @@
 // - Expiring roles automatically expire and are rejected by `has_role`
 // - Users with expiring roles cannot escalate or grant roles to others
 // - The root admin can always revoke expiring grants
+// - Threshold-controlled authorities cannot be mutated through the legacy
+//   single-admin path once threshold control is enabled
 //
 // MIGRATION FOR DEPLOYED INSTANCES
 // ────────────────────────────────
@@ -144,10 +173,15 @@
 // handoff completes. See `README.md` ("Migrating a deployed instance") for the
 // operational steps.
 //
+// Threshold multisignature state is likewise additive: `ThresholdConfig`,
+// `Signer`, `ActionApproval` and `EmergencyRecovery` entries read as absent
+// until first written, so deployed instances keep legacy single-admin
+// behaviour until an operator explicitly enables threshold control.
+//
 // ═══════════════════════════════════════════════════════════════════════════
 
 use predifi_errors::PrediFiError;
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Vec};
 
 /// Role-based access control enumeration.
 ///
@@ -290,6 +324,79 @@ pub struct ExpiringRoleRevokedEvent {
     pub role: Role,
 }
 
+/// Emitted when a signer is enrolled into a threshold-controlled authority.
+#[contractevent(topics = ["signer_enrolled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignerEnrolledEvent {
+    pub authority: Role,
+    pub signer: Address,
+    pub enrolled_by: Address,
+}
+
+/// Emitted when a signer is removed from a threshold-controlled authority.
+#[contractevent(topics = ["signer_revoked"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignerRevokedEvent {
+    pub authority: Role,
+    pub signer: Address,
+    pub revoked_by: Address,
+}
+
+/// Emitted when a signer is atomically replaced by another address.
+#[contractevent(topics = ["signer_rotated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignerRotatedEvent {
+    pub authority: Role,
+    pub old_signer: Address,
+    pub new_signer: Address,
+    pub rotated_by: Address,
+}
+
+/// Emitted when the approval threshold of an authority is changed.
+#[contractevent(topics = ["threshold_configured"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThresholdConfiguredEvent {
+    pub authority: Role,
+    pub threshold: u32,
+    pub configured_by: Address,
+}
+
+/// Emitted when the emergency recovery authority is designated or cleared.
+#[contractevent(topics = ["emergency_recovery_set"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyRecoverySetEvent {
+    pub authority: Role,
+    pub recovery: Option<Address>,
+    pub set_by: Address,
+}
+
+/// Emitted when threshold control is switched on or off for an authority.
+#[contractevent(topics = ["threshold_control_toggled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThresholdControlToggledEvent {
+    pub authority: Role,
+    pub enabled: bool,
+    pub toggled_by: Address,
+}
+
+/// Emitted when a signer approves a threshold-controlled action.
+#[contractevent(topics = ["action_approved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActionApprovedEvent {
+    pub authority: Role,
+    pub action_id: u64,
+    pub signer: Address,
+    pub approvals: u32,
+    pub threshold: u32,
+}
+
 /// Status of a prediction pool in the access control system.
 ///
 /// This enum tracks the lifecycle state of a pool for permission management.
@@ -345,6 +452,14 @@ pub enum DataKey {
     OperatorCount,
     /// Expiring role grant: `ExpiringRole(user_address, role)` -> ExpiringRoleGrant
     ExpiringRole(Address, Role),
+    /// Threshold configuration for an authority: `ThresholdConfig(authority)` -> ThresholdConfig
+    ThresholdConfig(Role),
+    /// Signer membership for an authority: `Signer(authority, signer)` -> ()
+    Signer(Role, Address),
+    /// Approval record for an action: `ActionApproval(authority, action_id, signer)` -> ()
+    ActionApproval(Role, u64, Address),
+    /// Emergency recovery authority: `EmergencyRecovery(authority)` -> Address
+    EmergencyRecovery(Role),
 }
 
 /// Represents a time-limited role grant with an expiry timestamp.
@@ -363,6 +478,20 @@ pub struct ExpiringRoleGrant {
     pub expires_at: u64,
     /// The admin address that granted this role.
     pub granted_by: Address,
+}
+
+/// Threshold configuration for a threshold-controlled authority.
+///
+/// When `enabled` is `false` the authority is governed by the legacy
+/// single-admin path. When `enabled` is `true`, mutations of the authority
+/// require `threshold` distinct signer approvals.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThresholdConfig {
+    /// Number of distinct signer approvals required to execute an action.
+    pub threshold: u32,
+    /// Whether threshold control is active for this authority.
+    pub enabled: bool,
 }
 
 #[contract]
@@ -418,7 +547,9 @@ impl AccessControl {
     /// Assigns a role to a user.
     ///
     /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
+    /// Returns `Unauthorized` if the caller is not the current admin, or if
+    /// threshold control is enabled for the `Admin` authority (the legacy
+    /// single-admin path must not bypass the threshold).
     pub fn assign_role(
         env: &Env,
         admin_caller: Address,
@@ -431,6 +562,8 @@ impl AccessControl {
         if admin_caller != current_admin {
             return Err(PrediFiError::Unauthorized);
         }
+
+        Self::ensure_legacy_admin_path(env)?;
 
         // Only increment operator count if the role is newly assigned
         let role_key = DataKey::Role(user.clone(), role.clone());
@@ -461,7 +594,8 @@ impl AccessControl {
     /// Revokes a role from a user.
     ///
     /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
+    /// Returns `Unauthorized` if the caller is not the current admin, or if
+    /// threshold control is enabled for the `Admin` authority.
     /// Returns `InsufficientPermissions` if the user does not have the specified role.
     /// Returns `AdminError` if the revocation would remove the `Admin` role from the
     /// current admin (the final admin). This is rejected so the contract can never be
@@ -482,6 +616,8 @@ impl AccessControl {
         if admin_caller != current_admin {
             return Err(PrediFiError::Unauthorized);
         }
+
+        Self::ensure_legacy_admin_path(env)?;
 
         if matches!(role, Role::Admin) && user == current_admin {
             return Err(PrediFiError::AdminError);
@@ -560,7 +696,8 @@ impl AccessControl {
     /// ledger timestamp. The admin can revoke the grant before expiry if needed.
     ///
     /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
+    /// Returns `Unauthorized` if the caller is not the current admin, or if
+    /// threshold control is enabled for the `Admin` authority.
     /// Returns `InvalidTimestamp` if the expiry timestamp is in the past.
     ///
     /// # Arguments
@@ -582,6 +719,8 @@ impl AccessControl {
         if admin_caller != current_admin {
             return Err(PrediFiError::Unauthorized);
         }
+
+        Self::ensure_legacy_admin_path(env)?;
 
         let current_time = env.ledger().timestamp();
         if expires_at <= current_time {
@@ -631,7 +770,8 @@ impl AccessControl {
     /// The admin can revoke any expiring grant at any time.
     ///
     /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
+    /// Returns `Unauthorized` if the caller is not the current admin, or if
+    /// threshold control is enabled for the `Admin` authority.
     /// Returns `InsufficientPermissions` if the user does not have the specified expiring role.
     ///
     /// # Arguments
@@ -651,6 +791,8 @@ impl AccessControl {
         if admin_caller != current_admin {
             return Err(PrediFiError::Unauthorized);
         }
+
+        Self::ensure_legacy_admin_path(env)?;
 
         // Check if the expiring role grant exists
         if !env
@@ -709,7 +851,8 @@ impl AccessControl {
     /// Transfers a role from one user to another.
     ///
     /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
+    /// Returns `Unauthorized` if the caller is not the current admin, or if
+    /// threshold control is enabled for the `Admin` authority.
     /// Returns `InsufficientPermissions` if the source user does not have the specified role.
     pub fn transfer_role(
         env: &Env,
@@ -724,6 +867,8 @@ impl AccessControl {
         if admin_caller != current_admin {
             return Err(PrediFiError::Unauthorized);
         }
+
+        Self::ensure_legacy_admin_path(env)?;
 
         if !env
             .storage()
@@ -748,290 +893,4 @@ impl AccessControl {
         let to_is_new = !env.storage().persistent().has(&to_key);
         env.storage().persistent().set(&to_key, &());
 
-        // Operator count: removed from `from` (always), added to `to` only if new
-        if matches!(role, Role::Operator) {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::OperatorCount)
-                .unwrap_or(0);
-            // `from` lost the role; `to` gains it only if they didn't already have it
-            // Net change: -1 (from) + (1 if to_is_new else 0)
-            let new_count = if to_is_new {
-                count
-            } else {
-                count.saturating_sub(1)
-            };
-            env.storage()
-                .instance()
-                .set(&DataKey::OperatorCount, &new_count);
-        }
-
-        RoleTransferredEvent {
-            admin: admin_caller,
-            from,
-            to,
-            role,
-        }
-        .publish(env);
-        Ok(())
-    }
-
-    /// Legacy admin transfer entry point, retained for ABI compatibility.
-    ///
-    /// Since the two-step handoff is mandatory, this function **no longer
-    /// transfers admin rights immediately**. It behaves exactly like
-    /// [`Self::propose_new_admin`]: the current admin nominates `new_admin` and
-    /// the nominee must then call [`Self::accept_admin_role`]. This keeps
-    /// deployed clients working while ensuring a handoff can never complete
-    /// without the new administrator proving control of their address.
-    ///
-    /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
-    /// Returns `InvalidData` if `new_admin` is the current admin.
-    pub fn transfer_admin(
-        env: &Env,
-        admin_caller: &Address,
-        new_admin: Address,
-    ) -> Result<(), PrediFiError> {
-        Self::propose_new_admin(env, admin_caller.clone(), new_admin)
-    }
-
-    /// Proposes a new admin (two-step transfer, step 1).
-    ///
-    /// Replaces any existing nomination. Replacing a nomination invalidates the
-    /// previous nominee: only the most recently proposed address can accept.
-    ///
-    /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
-    /// Returns `InvalidData` if `new_admin` is the current admin; use
-    /// [`Self::cancel_admin_transfer`] to withdraw a nomination instead.
-    pub fn propose_new_admin(
-        env: &Env,
-        current_admin: Address,
-        new_admin: Address,
-    ) -> Result<(), PrediFiError> {
-        current_admin.require_auth();
-
-        let stored_admin = Self::get_admin(env);
-        if current_admin != stored_admin {
-            return Err(PrediFiError::Unauthorized);
-        }
-
-        // Nominating the current admin would leave a confusing pending handoff
-        // that can be "accepted" as a no-op. Treat it as invalid input; a
-        // cancellation is the explicit way to clear a nomination.
-        if new_admin == current_admin {
-            return Err(PrediFiError::InvalidData);
-        }
-
-        let previous: Option<Address> = env.storage().instance().get(&DataKey::ProposedAdmin);
-
-        env.storage()
-            .instance()
-            .set(&DataKey::ProposedAdmin, &new_admin.clone());
-
-        AdminTransferProposedEvent {
-            admin: current_admin.clone(),
-            proposed_admin: new_admin.clone(),
-        }
-        .publish(env);
-
-        if let Some(previous) = previous {
-            if previous != new_admin {
-                AdminTransferReplacedEvent {
-                    admin: current_admin,
-                    previous_proposed_admin: previous,
-                    proposed_admin: new_admin,
-                }
-                .publish(env);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Cancels a pending admin nomination (current admin only).
-    ///
-    /// The current admin stays in office and the cancelled nominee can no longer
-    /// accept. Calling this without a pending nomination returns `AdminError`,
-    /// so callers can distinguish "nothing to cancel" from a successful cancel.
-    ///
-    /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
-    /// Returns `AdminError` if there is no pending nomination.
-    pub fn cancel_admin_transfer(env: &Env, current_admin: Address) -> Result<(), PrediFiError> {
-        current_admin.require_auth();
-
-        let stored_admin = Self::get_admin(env);
-        if current_admin != stored_admin {
-            return Err(PrediFiError::Unauthorized);
-        }
-
-        let cancelled_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::ProposedAdmin)
-            .ok_or(PrediFiError::AdminError)?;
-
-        env.storage().instance().remove(&DataKey::ProposedAdmin);
-
-        AdminTransferCancelledEvent {
-            admin: current_admin,
-            cancelled_admin,
-        }
-        .publish(env);
-
-        Ok(())
-    }
-
-    /// Accepts the admin role (two-step transfer, step 2).
-    ///
-    /// The caller must authenticate and must be exactly the address named in the
-    /// most recent nomination. Accepting clears the pending nomination and
-    /// atomically moves the admin role, so there is never a moment where the
-    /// contract has no administrator.
-    ///
-    /// # Errors
-    /// Returns `Unauthorized` if the caller is not the proposed admin (including
-    /// when no nomination exists, or when the nomination was replaced or
-    /// cancelled).
-    pub fn accept_admin_role(env: &Env, new_admin: Address) -> Result<(), PrediFiError> {
-        new_admin.require_auth();
-
-        let proposed_admin: Option<Address> = env.storage().instance().get(&DataKey::ProposedAdmin);
-        if proposed_admin != Some(new_admin.clone()) {
-            return Err(PrediFiError::Unauthorized);
-        }
-
-        let current_admin = Self::get_admin(env);
-        Self::apply_admin_transfer(env, current_admin.clone(), &new_admin);
-
-        AdminTransferAcceptedEvent {
-            admin: current_admin.clone(),
-            new_admin: new_admin.clone(),
-        }
-        .publish(env);
-
-        AdminTransferredEvent {
-            admin: current_admin,
-            new_admin,
-        }
-        .publish(env);
-
-        Ok(())
-    }
-
-    /// Checks if a user is the current admin.
-    #[must_use]
-    pub fn is_admin(env: &Env, user: &Address) -> bool {
-        let stored: Option<Address> = env.storage().instance().get(&DataKey::Admin);
-        match stored {
-            Some(admin) => admin == *user,
-            None => false,
-        }
-    }
-
-    /// Revokes all roles from a user.
-    ///
-    /// # Errors
-    /// Returns `Unauthorized` if the caller is not the current admin.
-    /// Returns `AdminError` if `user` is the current admin (the final admin), since
-    /// that would strip its `Admin` role; transfer admin first.
-    pub fn revoke_all_roles(
-        env: &Env,
-        admin_caller: Address,
-        user: Address,
-    ) -> Result<(), PrediFiError> {
-        admin_caller.require_auth();
-
-        let current_admin = Self::get_admin(env);
-        if admin_caller != current_admin {
-            return Err(PrediFiError::Unauthorized);
-        }
-
-        if user == current_admin {
-            return Err(PrediFiError::AdminError);
-        }
-
-        for role in &[
-            Role::Admin,
-            Role::Operator,
-            Role::Moderator,
-            Role::Oracle,
-            Role::User,
-        ] {
-            let key = DataKey::Role(user.clone(), role.clone());
-            if env.storage().persistent().has(&key) {
-                env.storage().persistent().remove(&key);
-                // Also remove expiring role grant if it exists
-                let expiring_key = DataKey::ExpiringRole(user.clone(), role.clone());
-                if env.storage().persistent().has(&expiring_key) {
-                    env.storage().persistent().remove(&expiring_key);
-                }
-                // Decrement operator count if the Operator role is being removed
-                if matches!(role, Role::Operator) {
-                    let count: u32 = env
-                        .storage()
-                        .instance()
-                        .get(&DataKey::OperatorCount)
-                        .unwrap_or(0);
-                    if count > 0 {
-                        env.storage()
-                            .instance()
-                            .set(&DataKey::OperatorCount, &(count - 1));
-                    }
-                }
-            }
-        }
-
-        AllRolesRevokedEvent {
-            admin: admin_caller,
-            user,
-        }
-        .publish(env);
-
-        Ok(())
-    }
-
-    /// Checks if a user has any of the specified roles.
-    ///
-    /// This function uses `has_role` internally, so it also validates expiry
-    /// for expiring role grants.
-    #[must_use]
-    pub fn has_any_role(env: &Env, user: &Address, roles: &soroban_sdk::Vec<Role>) -> bool {
-        for role in roles.iter() {
-            if Self::has_role(env, user.clone(), role.clone()) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Returns the number of addresses currently holding the Operator role.
-    ///
-    /// This is used by the predifi-contract to validate that `required_resolutions`
-    /// does not exceed the number of active operators (which would make the pool
-    /// permanently unresolvable).
-    #[must_use]
-    pub fn get_operator_count(env: &Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::OperatorCount)
-            .unwrap_or(0)
-    }
-
-    fn apply_admin_transfer(env: &Env, current_admin: Address, new_admin: &Address) {
-        env.storage().instance().set(&DataKey::Admin, new_admin);
-        env.storage().instance().remove(&DataKey::ProposedAdmin);
-
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Role(current_admin, Role::Admin));
-        env.storage()
-            .persistent()
-            .set(&DataKey::Role(new_admin.clone(), Role::Admin), &());
-    }
-}
-
-mod test;
+        // Operator count: removed from `from

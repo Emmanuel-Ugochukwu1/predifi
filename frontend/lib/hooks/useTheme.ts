@@ -2,26 +2,44 @@
 
 import { useState, useCallback, useEffect } from "react";
 
-export type Theme = "dark" | "light" | "system";
+/**
+ * "high-contrast" meets WCAG AA for text and critical controls across
+ * market and transaction states (issue #454).
+ */
+export type Theme = "dark" | "light" | "system" | "high-contrast";
 
 const STORAGE_KEY = "predifi:theme";
 
 function applyTheme(theme: Theme) {
   if (typeof document === "undefined") return;
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const resolved = theme === "system" ? (prefersDark ? "dark" : "light") : theme;
+  const resolved =
+    theme === "system" ? (prefersDark ? "dark" : "light") : theme;
   document.documentElement.setAttribute("data-theme", resolved);
-  if (resolved === "dark") {
+  if (resolved === "dark" || resolved === "high-contrast") {
     document.documentElement.classList.add("dark");
   } else {
     document.documentElement.classList.remove("dark");
+  }
+  // Persist the high-contrast class so CSS can target it independently of
+  // the dark/light split.
+  if (resolved === "high-contrast") {
+    document.documentElement.classList.add("high-contrast");
+  } else {
+    document.documentElement.classList.remove("high-contrast");
   }
 }
 
 function readStored(): Theme {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored === "dark" || stored === "light" || stored === "system") return stored;
+    if (
+      stored === "dark" ||
+      stored === "light" ||
+      stored === "system" ||
+      stored === "high-contrast"
+    )
+      return stored;
   } catch {
     // ignore
   }

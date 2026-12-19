@@ -11,13 +11,21 @@
 //! without any changes.
 
 pub mod checkpoints;
-pub mod health;
+pub mod event_projection;
 
 mod pools;
 mod predictions;
 mod referrals;
-// pub mod outbox;
+pub mod market_history;
+pub mod market_history_archive;
+pub mod discussions;
+pub mod outbox;
 pub mod metrics;
+pub mod portfolio_exports;
+pub mod portfolio_ledger;
+pub mod portfolio_pnl;
+pub mod portfolio_snapshots;
+pub mod protocol_revenue;
 
 // ── Re-export every public item from each repository module ──────────────────
 // This keeps the `crate::db::*` call surface identical to the original
@@ -102,7 +110,57 @@ pub use referrals::{
     insert_referrals_bulk_tx,
 };
 
+pub use event_projection::{
+    project_event_tx, project_events, ContractEvent, EventKey, ProjectedEvent, ProjectionSummary,
+};
 
+pub use outbox::{ClaimedNotification, NotificationIntent};
+
+pub use portfolio_ledger::{
+    explain_wallet_activity_plan, get_wallet_activity, ActivityCursor, ActivityEvent,
+    IndexingStatus, WalletActivityItem, WalletActivityPage, DEFAULT_ACTIVITY_PAGE_SIZE,
+    MAX_ACTIVITY_PAGE_SIZE,
+};
+
+pub use portfolio_pnl::{
+    calculate_portfolio_pnl, calculate_position_pnl, MissingInputReason, PoolLifecycle,
+    PortfolioPnl, PositionInputs, PositionPnl, PNL_MODEL_VERSION,
+};
+
+pub use portfolio_snapshots::{
+    explain_portfolio_snapshot_plan, generate_portfolio_snapshot, generate_portfolio_snapshot_at,
+    PortfolioSnapshot, SnapshotError,
+};
+
+pub use portfolio_exports::{
+    cancel_export, create_export, explain_export_rows_plan, get_export_artifact,
+    get_export_status, run_next_export, ArtifactResult, CancelOutcome, ExportStatus,
+    ExportStatusView, DEFAULT_ROW_LIMIT, DEFAULT_TIME_LIMIT_SECS, EXPORT_KIND, MAX_ROW_LIMIT,
+    MAX_TIME_LIMIT_SECS,
+};
+
+pub use market_history::{
+    bucket_cumulative_stake, bucket_count, floor_to_bucket, get_market_history, BucketWidth,
+    MarketHistoryError, MarketHistoryPage, MarketValueSample, RawStakeEvent,
+    MAX_BUCKETS_PER_QUERY,
+};
+
+pub use market_history_archive::{
+    archive_market_history, restore_market_history_archive, ArchiveError,
+};
+
+pub use discussions::{
+    create_comment, edit_comment, list_thread, report_comment, set_moderation_state,
+    soft_delete_comment, Comment, CommentError, CommentReport, ModerationState, ThreadNode,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DEPTH, MAX_BODY_BYTES_LIMIT, MAX_DEPTH_LIMIT,
+};
+
+pub use protocol_revenue::{
+    get_market_revenue, get_market_revenue_view, insert_protocol_revenue_event,
+    insert_protocol_revenue_event_tx, list_market_revenue_events, reconcile_market_revenue,
+    MarketRevenueEvent, MarketRevenueEventKind, MarketRevenueReconciliation,
+    MarketRevenueSummary, MarketRevenueView, ProtocolRevenueError, RevenueReconciliationStatus,
+};
 
 use std::time::Duration;
 
@@ -113,7 +171,55 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 
-pub use health::{DependencyHealth, DependencyStatus, ReadinessReport};
+// ── Connection budget ─────────────────────────────────────────────────────────
+
+/// Maximum number of PostgreSQL connections reserved for administration
+/// (migrations, `psql` sessions, monitoring) on top of the service budget.
+pub const ADMIN_CONNECTION_HEADROOM: u32 = 10;
+
+/// Compute the global connection budget for a deployment.
+///
+/// The budget is the database's `max_connections` minus a fixed headroom for
+/// administration. Every service pool must fit inside this budget so that
+/// scaling or rolling deployments cannot exhaust the database.
+pub fn global_connection_budget(db_max_connections: u32) -> u32 {
+    db_max_connections.saturating_sub(ADMIN_CONNECTION_HEADROOM)
+}
+
+/// Error returned when a pool configuration would exceed the global budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionBudgetError {
+    /// Connections requested by this pool.
+    pub requested: u32,
+    /// Total connections allowed across all services.
+    pub budget: u32,
+}
+
+impl std::fmt::Display for ConnectionBudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pool max_connections ({}) exceeds global connection budget ({})",
+            self.requested, self.budget
+        )
+    }
+}
+
+impl std::error::Error for ConnectionBudgetError {}
+
+/// Validate that a pool requesting `requested` connections fits within the
+/// global budget derived from `db_max_connections`.
+pub fn check_connection_budget(
+    requested: u32,
+    db_max_connections: u32,
+) -> Result<(), ConnectionBudgetError> {
+    let budget = global_connection_budget(db_max_connections);
+    if requested > budget {
+        Err(ConnectionBudgetError { requested, budget })
+    } else {
+        Ok(())
+    }
+}
 
 // ── Pool creation error ───────────────────────────────────────────────────────
 
@@ -161,6 +267,21 @@ pub fn is_transient_error(err: &sqlx::Error) -> bool {
 /// `db_connect_max_delay_ms`) are all validated at startup by
 /// [`crate::config::Config::validate`].
 pub async fn create_pool(config: &Config) -> Result<PgPool, PoolCreationError> {
+    // Refuse to build a pool that would blow the global connection budget.
+    if let Err(budget_err) =
+        check_connection_budget(config.db_max_connections, config.db_max_connections)
+    {
+        error!(
+            requested = budget_err.requested,
+            budget = budget_err.budget,
+            "refusing to create database pool: connection budget exceeded"
+        );
+        return Err(PoolCreationError {
+            last_error: sqlx::Error::Configuration(Box::new(budget_err)),
+            attempts: 0,
+        });
+    }
+
     let connect = || async {
         let future = PgPoolOptions::new()
             .max_connections(config.db_max_connections)
@@ -184,6 +305,89 @@ pub async fn create_pool(config: &Config) -> Result<PgPool, PoolCreationError> {
     )
     .await
 }
+
+// ── Request deadline propagation ──────────────────────────────────────────────
+
+/// Error returned when a database operation is cancelled because the caller's
+/// request deadline expired before the query completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineExceeded {
+    /// The remaining budget that was applied to the query, in milliseconds.
+    pub budget_ms: u64,
+}
+
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "database operation cancelled: request deadline exceeded (budget {}ms)",
+            self.budget_ms
+        )
+    }
+}
+
+impl std::error::Error for DeadlineExceeded {}
+
+/// Convert a remaining request budget into a query timeout, returning `None`
+/// when the budget is already exhausted.
+///
+/// A zero or negative remaining budget means the caller has no time left, so
+/// the query must not be started at all.
+pub fn query_timeout_from_budget(remaining: Duration) -> Option<Duration> {
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(remaining)
+    }
+}
+
+/// Run `op` bounded by the caller's remaining request budget.
+///
+/// The future is dropped (cancelling the in-flight query) as soon as the
+/// budget expires, and a [`DeadlineExceeded`] error is returned so callers can
+/// map it to a stable retryable response. If the budget is already exhausted
+/// the operation is never polled.
+pub async fn with_request_deadline<T, Fut, E>(
+    remaining: Duration,
+    op: Fut,
+) -> Result<T, DeadlineError<E>>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let Some(timeout) = query_timeout_from_budget(remaining) else {
+        return Err(DeadlineError::Deadline(DeadlineExceeded {
+            budget_ms: remaining.as_millis() as u64,
+        }));
+    };
+
+    match tokio::time::timeout(timeout, op).await {
+        Ok(result) => result.map_err(DeadlineError::Operation),
+        Err(_) => Err(DeadlineError::Deadline(DeadlineExceeded {
+            budget_ms: timeout.as_millis() as u64,
+        })),
+    }
+}
+
+/// Outcome of [`with_request_deadline`]: either the operation's own error or a
+/// deadline expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeadlineError<E> {
+    /// The operation completed with its own error.
+    Operation(E),
+    /// The request budget expired and the operation was cancelled.
+    Deadline(DeadlineExceeded),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for DeadlineError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeadlineError::Operation(err) => write!(f, "{err}"),
+            DeadlineError::Deadline(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for DeadlineError<E> {}
 
 // ── Readiness probe ───────────────────────────────────────────────────────────
 
@@ -319,6 +523,30 @@ mod tests {
     }
 
     #[test]
+    fn global_budget_reserves_admin_headroom() {
+        assert_eq!(global_connection_budget(100), 100 - ADMIN_CONNECTION_HEADROOM);
+        assert_eq!(global_connection_budget(5), 0, "budget saturates at zero");
+    }
+
+    #[test]
+    fn connection_budget_rejects_oversized_pool() {
+        assert!(check_connection_budget(50, 100).is_ok());
+        let err = check_connection_budget(200, 100).unwrap_err();
+        assert_eq!(err.requested, 200);
+        assert_eq!(err.budget, global_connection_budget(100));
+        assert!(err.to_string().contains("exceeds global connection budget"));
+    }
+
+    #[tokio::test]
+    async fn create_pool_refuses_unsafe_configuration() {
+        let mut config = crate::config::Config::default_for_test();
+        config.db_max_connections = config.db_max_connections.saturating_add(1_000);
+        let result = create_pool(&config).await;
+        let err = result.expect_err("oversized pool must be rejected");
+        assert_eq!(err.attempts, 0, "budget check must fail before connecting");
+    }
+
+    #[test]
     fn is_transient_error_identifies_pool_timeout() {
         assert!(is_transient_error(&sqlx::Error::PoolTimedOut));
         assert!(!is_transient_error(&sqlx::Error::PoolClosed));
@@ -417,5 +645,73 @@ mod tests {
         };
         assert!(claimed.can_retry());
         assert_eq!(claimed.remaining_attempts(), 3);
+    }
+
+    #[test]
+    fn query_timeout_from_budget_rejects_exhausted_budget() {
+        assert_eq!(query_timeout_from_budget(Duration::ZERO), None);
+        assert_eq!(
+            query_timeout_from_budget(Duration::from_millis(25)),
+            Some(Duration::from_millis(25))
+        );
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_returns_operation_result_within_budget() {
+        let result: Result<u32, DeadlineError<&str>> =
+            with_request_deadline(Duration::from_secs(5), async { Ok(7u32) }).await;
+        assert_eq!(result, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_cancels_abandoned_work_on_expiry() {
+        let started = Arc::new(AtomicU32::new(0));
+        let started_clone = started.clone();
+        let completed = Arc::new(AtomicU32::new(0));
+        let completed_clone = completed.clone();
+
+        let result: Result<(), DeadlineError<&str>> = with_request_deadline(
+            Duration::from_millis(20),
+            async move {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_secs(5)).await;
+                completed_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(DeadlineError::Deadline(_))));
+        assert_eq!(started.load(Ordering::SeqCst), 1, "work should have started");
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            0,
+            "abandoned work must be cancelled, not completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_does_not_poll_when_budget_exhausted() {
+        let polled = Arc::new(AtomicU32::new(0));
+        let polled_clone = polled.clone();
+
+        let result: Result<(), DeadlineError<&str>> = with_request_deadline(
+            Duration::ZERO,
+            async move {
+                polled_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(DeadlineError::Deadline(_))));
+        assert_eq!(polled.load(Ordering::SeqCst), 0, "query must not start");
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_preserves_operation_errors() {
+        let result: Result<(), DeadlineError<&str>> =
+            with_request_deadline(Duration::from_secs(5), async { Err("boom") }).await;
+        assert_eq!(result, Err(DeadlineError::Operation("boom")));
     }
 }

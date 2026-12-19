@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** `upgrade_contract` now requires a prior `propose_upgrade` (hash + rationale), a 24 h delay and an unexpired proposal. Adds `cancel_upgrade`, `get_pending_upgrade`, events `upgrade_proposed` / `upgrade_cancelled` (#417).
+
 ## [0.1.0] - 2026-03-24
 
 ### Added

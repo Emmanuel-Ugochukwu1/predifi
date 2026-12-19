@@ -10,19 +10,27 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 
 | Document | Description | Status |
 |----------|-------------|--------|
+| **[DEVELOPER_PORTAL.md](./DEVELOPER_PORTAL.md)** | **Developer portal landing page** — task-oriented index for external integrators | Current |
+| **[CONTRACT_INTERFACE_DESCRIPTORS.md](./CONTRACT_INTERFACE_DESCRIPTORS.md)** | **Contract interface descriptors** — release-pinned specs, hashes, and verification | Current |
+| **[INTEGRATION_COMPATIBILITY_MATRIX.md](./INTEGRATION_COMPATIBILITY_MATRIX.md)** | **Versioned integration compatibility matrix** — supported component combinations with validation evidence | Current |
 | **[API_REFERENCE.md](./API_REFERENCE.md)** | Complete API reference with OpenAPI specification, authentication, rate limiting, and WebSocket subscriptions | Current |
 | **[MIGRATION_DEPLOYMENT_GUIDE.md](./MIGRATION_DEPLOYMENT_GUIDE.md)** | Database migration safety guide, lock classifications, rollback runbooks, and recovery procedures | Current |
 | **[releases/staged-deployment-checklist.md](./releases/staged-deployment-checklist.md)** | Ordered, auditable staged deployment, verification, sign-off, and rollback procedure | Current |
+| **[MAINTAINER_HANDOFF_CHECKLIST.md](./MAINTAINER_HANDOFF_CHECKLIST.md)** | Critical-component maintainer ownership transfer, access rotation, and continuity checklist | Current |
 | **[OPENAPI_CLIENT_GENERATION.md](./OPENAPI_CLIENT_GENERATION.md)** | Guide for generating client SDKs in TypeScript, Python, and Rust | Current |
 | **[SMART_CONTRACT_DEPLOYMENT_GUIDE.md](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)** | Step-by-step guide for deploying PrediFi smart contracts to Stellar testnet and mainnet | Current |
 | **[quickstart.md](./quickstart.md)** | Quick start guide for developers | Current |
 | **[ARCHITECTURE_OVERVIEW.md](./ARCHITECTURE_OVERVIEW.md)** | System architecture and component overview | Current |
+| **[ARCHITECTURE_FRESHNESS_CHECKS.md](./ARCHITECTURE_FRESHNESS_CHECKS.md)** | Automated architecture diagram freshness verification and drift handling | Current |
 | **[ERROR_HANDLING_REFERENCE.md](./ERROR_HANDLING_REFERENCE.md)** | Comprehensive error codes and troubleshooting | Current |
 | **[troubleshooting.md](./troubleshooting.md)** | Common issues and solutions | Current |
 | **[prediction-lifecycle.md](./prediction-lifecycle.md)** | Prediction market lifecycle documentation | Current |
 | **[EVENT_SCHEMAS.md](./EVENT_SCHEMAS.md)** | Versioned contract event schema reference for external indexers | Current |
 | **[oracles.md](./oracles.md)** | Oracle integration documentation | Current |
 | **[resolution-challenge-window.md](./resolution-challenge-window.md)** | Post-resolution challenge window, bonds and state diagram | Current |
+| **[duplicate-market-proposals.md](./duplicate-market-proposals.md)** | Advisory duplicate checks for market drafts and distinction workflow | Current |
+| **[market-category-taxonomy.md](./market-category-taxonomy.md)** | Stable, governed market category IDs, aliases, and migration behavior | Current |
+| **[conditional-markets-rfc.md](./conditional-markets-rfc.md)** | Proposed conditional-market dependency, cancellation, and resolution semantics | Proposed |
 | **[whitelist-events.md](./whitelist-events.md)** | Token whitelist events documentation | Current |
 | **[rate-limiting.md](./rate-limiting.md)** | Rate limiting configuration and behavior | Current |
 | **[glossary.md](./glossary.md)** | Terminology and definitions | Current |
@@ -114,11 +122,12 @@ These documents are point-in-time reports and are maintained for historical refe
 
 ### For Developers
 
-1. **Start Here**: [Quickstart Guide](./quickstart.md)
-2. **API Documentation**: [API Reference](./API_REFERENCE.md)
-3. **Smart Contract Deployment**: [Deployment Guide](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)
-4. **Client SDKs**: [OpenAPI Client Generation](./OPENAPI_CLIENT_GENERATION.md)
-5. **Frontend Performance**: [CLS Implementation Guide](./frontend/README_CLS_IMPLEMENTATION.md)
+1. **Start Here**: [Developer Portal](./DEVELOPER_PORTAL.md)
+2. **Quickstart**: [Quickstart Guide](./quickstart.md)
+3. **API Documentation**: [API Reference](./API_REFERENCE.md)
+4. **Smart Contract Deployment**: [Deployment Guide](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)
+5. **Client SDKs**: [OpenAPI Client Generation](./OPENAPI_CLIENT_GENERATION.md)
+6. **Frontend Performance**: [CLS Implementation Guide](./frontend/README_CLS_IMPLEMENTATION.md)
 
 ### For Operators
 
@@ -126,6 +135,10 @@ These documents are point-in-time reports and are maintained for historical refe
 2. **System Architecture**: [Architecture Overview](./ARCHITECTURE_OVERVIEW.md)
 3. **Treasury Withdrawals**: [Treasury Authority & Limits](./treasury.md)
 4. **Error Handling**: [Error Reference](./ERROR_HANDLING_REFERENCE.md)
+5. **Alert Runbooks**: [Runbooks & alert ownership](./runbooks/README.md)
+6. **SLOs & Error Budgets**: [Service-level objectives](./observability/slos.md)
+7. **Schema Changes**: [Expand–migrate–contract policy](./migrations/expand-migrate-contract.md)
+8. **Infrastructure Drift**: [Terraform drift review](../terraform/DRIFT.md)
 
 ### For Integrators
 
@@ -146,6 +159,9 @@ These documents are point-in-time reports and are maintained for historical refe
 │
 docs/                                  # Documentation directory
 ├── README.md                          # This documentation index
+├── DEVELOPER_PORTAL.md                # Developer portal landing page
+├── CONTRACT_INTERFACE_DESCRIPTORS.md  # Contract interface descriptors
+├── INTEGRATION_COMPATIBILITY_MATRIX.md # Integration compatibility matrix
 ├── audits/                            # Security & arithmetic audit reports
 │   ├── ARITHMETIC_AUDIT_START_HERE.md
 │   ├── ARITHMETIC_AUDIT_SUMMARY.md

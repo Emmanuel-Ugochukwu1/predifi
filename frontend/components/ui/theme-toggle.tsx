@@ -1,22 +1,24 @@
 "use client";
 
-import { Sun, Moon, Monitor } from "lucide-react";
+import { Sun, Moon, Monitor, SunMoon } from "lucide-react";
 import { useThemeContext } from "@/lib/context";
 import type { Theme } from "@/lib/hooks/useTheme";
 import { cn } from "@/lib/utils";
 
-const CYCLE: Theme[] = ["dark", "light", "system"];
+const CYCLE: Theme[] = ["dark", "light", "system", "high-contrast"];
 
 const ICONS: Record<Theme, React.ReactNode> = {
   dark: <Moon className="w-4 h-4" />,
   light: <Sun className="w-4 h-4" />,
   system: <Monitor className="w-4 h-4" />,
+  "high-contrast": <SunMoon className="w-4 h-4" />,
 };
 
 const LABELS: Record<Theme, string> = {
   dark: "Dark",
   light: "Light",
   system: "System",
+  "high-contrast": "High contrast",
 };
 
 interface ThemeToggleProps {

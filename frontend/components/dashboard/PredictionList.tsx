@@ -12,7 +12,8 @@ import { ChefHat, ChevronRight, Users } from "lucide-react";
 // ---------------------------------------------------------------------------
 
 interface Prediction {
-  id: string;
+  /** Stable semantic outcome identifier (never a positional index). */
+  outcomeId: string;
   title: string;
   date: string;
   potentialPayout: string;
@@ -22,7 +23,33 @@ interface Prediction {
   creator: string;
   participants: number;
   status: "Pending" | "Completed";
+  /** ISO-8601 claim deadline; undefined when the outcome is not claimable. */
+  claimDeadline?: string;
 }
+
+type ClaimDeadlineState = "claimable" | "expired" | "unclaimed";
+
+function getClaimDeadlineState(
+  deadline: string | undefined,
+  now: number = Date.now(),
+): ClaimDeadlineState {
+  if (!deadline) return "unclaimed";
+  const deadlineMs = Date.parse(deadline);
+  if (Number.isNaN(deadlineMs)) return "unclaimed";
+  return deadlineMs > now ? "claimable" : "expired";
+}
+
+const CLAIM_STATE_LABEL: Record<ClaimDeadlineState, string> = {
+  claimable: "Claimable",
+  expired: "Claim expired",
+  unclaimed: "Unclaimed funds",
+};
+
+const CLAIM_STATE_CLASS: Record<ClaimDeadlineState, string> = {
+  claimable: "text-emerald-400",
+  expired: "text-amber-400",
+  unclaimed: "text-zinc-400",
+};
 
 // ---------------------------------------------------------------------------
 // Data (module-level constant — never recreated)
@@ -30,7 +57,7 @@ interface Prediction {
 
 const activePredictions: Prediction[] = [
   {
-    id: "1",
+    outcomeId: "outcome:btc-125000-above:2025-04-18",
     title: "125,000 or above",
     date: "2025-04-18T21:43:00Z",
     potentialPayout: "179.52 strk",
@@ -40,6 +67,7 @@ const activePredictions: Prediction[] = [
     creator: "Best Al this mon...",
     participants: 185,
     status: "Pending",
+    claimDeadline: "2025-05-18T21:43:00Z",
   },
 ];
 
@@ -52,6 +80,8 @@ const PredictionCard = memo(function PredictionCard({
 }: {
   prediction: Prediction;
 }) {
+  const claimState = getClaimDeadlineState(prediction.claimDeadline);
+
   return (
     <Card className="bg-[#1E1E1E] border-none text-white overflow-hidden">
       <CardContent className="p-0">
@@ -98,6 +128,30 @@ const PredictionCard = memo(function PredictionCard({
                 copyOptions={{ successDescription: `ID ${prediction.idNo} copied to clipboard` }}
               />
             </div>
+          </div>
+          <div className="flex justify-between items-center text-sm">
+            <span className="text-zinc-400">Outcome ID</span>
+            <div className="flex items-center gap-2 text-white font-mono text-xs">
+              <span className="truncate max-w-[180px]" title={prediction.outcomeId}>
+                {prediction.outcomeId}
+              </span>
+              <CopyButton
+                text={prediction.outcomeId}
+                size="xs"
+                aria-label={`Copy outcome ID ${prediction.outcomeId}`}
+                copyOptions={{
+                  successDescription: `Outcome ID ${prediction.outcomeId} copied to clipboard`,
+                }}
+              />
+            </div>
+          </div>
+          <div className="flex justify-between items-center text-sm">
+            <span className="text-zinc-400">Claim deadline</span>
+            <span className={cn("font-medium", CLAIM_STATE_CLASS[claimState])}>
+              {prediction.claimDeadline
+                ? `${formatUtcDateTime(prediction.claimDeadline)} · ${CLAIM_STATE_LABEL[claimState]}`
+                : CLAIM_STATE_LABEL[claimState]}
+            </span>
           </div>
         </div>
 
@@ -175,7 +229,7 @@ export function PredictionList() {
       {activeTab === "active" ? (
         <div className="max-h-[600px] overflow-y-auto space-y-4 pr-2">
           {activePredictions.map((prediction) => (
-            <PredictionCard key={prediction.id} prediction={prediction} />
+            <PredictionCard key={prediction.outcomeId} prediction={prediction} />
           ))}
         </div>
       ) : (

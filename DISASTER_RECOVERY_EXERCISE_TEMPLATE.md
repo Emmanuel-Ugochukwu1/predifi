@@ -6,6 +6,41 @@
 **Primary Region**: [us-east-1]  
 **Alternate Region**: [us-west-2]  
 
+## Objective Results
+
+Copy the approved targets from `DISASTER_RECOVERY_PLAN.md` before the exercise. Enter observed durations and recovery points only after collecting exercise evidence; leave them blank until measured. Record evidence links or artifact identifiers, not credentials or database contents.
+
+| Service | Target RTO | Actual RTO | Target RPO | Actual RPO | Evidence / Result |
+|---------|------------|------------|------------|------------|-------------------|
+| Frontend | 15 min | [duration] | N/A | N/A | [evidence / pass or miss] |
+| Backend API | 4–6 hr | [duration] | 1 hr (database-backed state) | [duration] | [evidence / pass or miss] |
+| PostgreSQL | 4–8 hr | [duration] | 1 hr | [duration] | [evidence / pass or miss] |
+| Redis cache | 30 min | [duration] | 60 sec / one rate-limit window | [duration] | [evidence / pass or miss] |
+| Stellar RPC | 10 min | [duration] | N/A | N/A | [evidence / pass or miss] |
+| Configuration / secrets | 90 min | [duration] | 30 min | [duration] | [evidence / pass or miss] |
+
+The regional RTO target for the backend and database is measured separately for each service. The plan's ideal phase durations are estimates, not exercise results or substitutes for these targets.
+
+## 0. PostgreSQL Backup Restore Drill Evidence
+
+**Scheduled cadence**: Monthly (`PostgreSQL Restore Drill` workflow)
+**Exercise owner**: [Database / Infrastructure owner]
+**AWS account and restore region**: [NON-PRODUCTION ACCOUNT / REGION]
+**Isolated subnet group and security group**: [IDENTIFIERS]
+**Restore role**: [DEDICATED OIDC ROLE ARN]
+**Evidence artifact**: [WORKFLOW RUN / ARTIFACT URL]
+**Production application credentials used**: No
+
+| Measurement | Target | Achieved |
+|-------------|--------|----------|
+| Latest restorable point age (RPO) | 3,600 seconds | [seconds] |
+| Restore and validation duration (RTO) | 14,400 seconds | [seconds] |
+| Pools / predictions restored | Informational | [counts] |
+| Orphan predictions / negative totals / negative amounts | 0 / 0 / 0 | [counts] |
+| Temporary instance cleanup | Required | [timestamp / status] |
+
+Record failed drills as well as successful ones. Keep only the JSON evidence artifact; never include database passwords, Terraform state, or database dumps. An RPO/RTO miss requires an owner and remediation date before closing the exercise.
+
 ---
 
 ## 1. Exercise Participants

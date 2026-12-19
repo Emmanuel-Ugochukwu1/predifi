@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
+
+use crate::trace_propagation::{self, TraceContext};
 
 /// Default maximum delivery attempts before a job is dead-lettered.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
@@ -95,6 +97,10 @@ pub struct Job {
     pub attempts: u32,
     /// Optional ledger for diagnostics.
     pub ledger: Option<u64>,
+    /// W3C trace context of the request that produced this job, so the
+    /// worker can rejoin the originating trace when processing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_context: Option<TraceContext>,
 }
 
 /// Entry parked in the dead-letter queue after exhausting retries.
@@ -191,10 +197,17 @@ impl JobQueue {
     }
 
     /// Enqueue a job for (re)processing. No-ops if already processed.
-    pub fn enqueue(&self, job: Job) -> bool {
+    ///
+    /// When `job.trace_context` is `None` it is filled from the ambient
+    /// task-local context, so jobs created inside an HTTP request or worker
+    /// span automatically carry the originating trace.
+    pub fn enqueue(&self, mut job: Job) -> bool {
         if self.already_processed(&job.id) {
             info!(job_id = %job.id, kind = %job.kind, "skipping duplicate job (idempotent)");
             return false;
+        }
+        if job.trace_context.is_none() {
+            job.trace_context = trace_propagation::current();
         }
         self.inner
             .pending
@@ -352,6 +365,11 @@ impl JobQueue {
     }
 
     /// Run `handler` with retry/DLQ/idempotency semantics for a single job.
+    ///
+    /// The job's [`TraceContext`] (or the ambient task-local context) is
+    /// restored for the duration of processing so database and RPC work done
+    /// by the handler joins the originating trace, and a `worker.job` span
+    /// links the stages together.
     pub async fn process_with_retry<F, Fut>(&self, mut job: Job, handler: F) -> Result<(), String>
     where
         F: Fn(Job) -> Fut,
@@ -362,48 +380,73 @@ impl JobQueue {
             return Ok(());
         }
 
-        loop {
-            let delay = self.inner.policy.delay_before_attempt(job.attempts + 1);
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
+        let ctx = job
+            .trace_context
+            .clone()
+            .or_else(trace_propagation::current);
+        let span = tracing::info_span!(
+            "worker.job",
+            job_id = %job.id,
+            kind = %job.kind,
+            trace_id = %ctx.as_ref().map(|c| c.trace_id.as_str()).unwrap_or(""),
+            attempts = job.attempts as u64,
+            payload_preview = %trace_propagation::payload_preview(&job.payload),
+        );
+        if let Some(ctx) = &ctx {
+            ctx.set_as_parent(&span);
+        }
 
-            match handler(job.clone()).await {
-                Ok(()) => {
-                    self.record_success(&job);
-                    return Ok(());
+        // `Span` is `Clone`; the retry loop records updated attempt counts on a
+        // clone so the original remains available to `.instrument(span)` below.
+        let span_loop = span.clone();
+
+        let process = async move {
+            loop {
+                let delay = self.inner.policy.delay_before_attempt(job.attempts + 1);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
-                Err(e) => {
-                    job.attempts = job.attempts.saturating_add(1);
-                    if !self.inner.policy.should_retry(job.attempts) {
+                span_loop.record("attempts", job.attempts as u64);
+
+                match handler(job.clone()).await {
+                    Ok(()) => {
+                        self.record_success(&job);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        job.attempts = job.attempts.saturating_add(1);
+                        if !self.inner.policy.should_retry(job.attempts) {
+                            self.inner
+                                .last_failure_ms
+                                .store(unix_ms_now(), Ordering::Relaxed);
+                            self.inner
+                                .consecutive_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.push_dlq(DeadLetterEntry {
+                                job: job.clone(),
+                                last_error: e.clone(),
+                                failed_at_unix_ms: unix_ms_now(),
+                            });
+                            return Err(e);
+                        }
+                        warn!(
+                            job_id = %job.id,
+                            attempts = job.attempts,
+                            error = %e,
+                            "retrying job"
+                        );
                         self.inner
                             .last_failure_ms
                             .store(unix_ms_now(), Ordering::Relaxed);
                         self.inner
                             .consecutive_failures
                             .fetch_add(1, Ordering::Relaxed);
-                        self.push_dlq(DeadLetterEntry {
-                            job: job.clone(),
-                            last_error: e.clone(),
-                            failed_at_unix_ms: unix_ms_now(),
-                        });
-                        return Err(e);
                     }
-                    warn!(
-                        job_id = %job.id,
-                        attempts = job.attempts,
-                        error = %e,
-                        "retrying job"
-                    );
-                    self.inner
-                        .last_failure_ms
-                        .store(unix_ms_now(), Ordering::Relaxed);
-                    self.inner
-                        .consecutive_failures
-                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
+        };
+
+        trace_propagation::scope_optional(ctx, process.instrument(span)).await
     }
 }
 
@@ -447,7 +490,7 @@ impl Outbox {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT INTO notification_outbox (job_id, kind, payload, ledger, attempts, available_at)
+            INSERT INTO background_job_outbox (job_id, kind, payload, ledger, attempts, available_at)
             VALUES ($1, $2, $3, $4, 0, NOW())
             ON CONFLICT (job_id) DO NOTHING
             "#,
@@ -471,7 +514,7 @@ impl Outbox {
         let rows = sqlx::query(
             r#"
             SELECT id, job_id, kind, payload, attempts, ledger
-            FROM notification_outbox
+            FROM background_job_outbox
             WHERE status = 'pending'
               AND available_at <= NOW()
               AND (locked_until IS NULL OR locked_until < NOW())
@@ -489,7 +532,7 @@ impl Outbox {
             let id: i64 = row.try_get("id")?;
             sqlx::query(
                 r#"
-                UPDATE notification_outbox
+                UPDATE background_job_outbox
                 SET status = 'in_flight',
                     locked_until = NOW() + ($2::bigint * INTERVAL '1 millisecond')
                 WHERE id = $1
@@ -517,7 +560,7 @@ impl Outbox {
     pub async fn mark_delivered(&self, id: i64) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            UPDATE notification_outbox
+            UPDATE background_job_outbox
             SET status = 'delivered', delivered_at = NOW(), locked_until = NULL
             WHERE id = $1
             "#,
@@ -542,7 +585,7 @@ impl Outbox {
             let delay = self.policy.delay_before_attempt(next_attempt + 1);
             sqlx::query(
                 r#"
-                UPDATE notification_outbox
+                UPDATE background_job_outbox
                 SET status = 'pending',
                     attempts = $2,
                     last_error = $3,
@@ -561,7 +604,7 @@ impl Outbox {
         } else {
             sqlx::query(
                 r#"
-                UPDATE notification_outbox
+                UPDATE background_job_outbox
                 SET status = 'failed',
                     attempts = $2,
                     last_error = $3,
@@ -583,7 +626,7 @@ impl Outbox {
     pub async fn reclaim_expired(&self) -> Result<u64, sqlx::Error> {
         let res = sqlx::query(
             r#"
-            UPDATE notification_outbox
+            UPDATE background_job_outbox
             SET status = 'pending', locked_until = NULL
             WHERE status = 'in_flight' AND locked_until < NOW()
             "#,
@@ -707,6 +750,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: Some(1),
+            trace_context: None,
         };
         assert!(q.enqueue(job.clone()));
         q.mark_processed("evt-1");
@@ -727,9 +771,13 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         q.record_failure(job.clone(), "boom");
         assert_eq!(q.dead_letters().len(), 0); // first failure → retry
+        // The retry carries a (short) backoff delay before it becomes ready;
+        // wait it out rather than racing `dequeue_ready` against it.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let mut retried = q.dequeue_ready().expect("pending retry");
         retried.attempts = 1;
         q.record_failure(retried, "boom again");
@@ -750,6 +798,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         q.record_failure(job, "fatal");
         assert_eq!(q.dead_letters().len(), 1);
@@ -768,6 +817,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         q.record_success(&job);
         let h = q.health();
@@ -792,6 +842,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         let result = q
             .process_with_retry(job, |_j| {
@@ -824,6 +875,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         let result = q
             .process_with_retry(job, |_j| async { Err("always".into()) })
@@ -848,6 +900,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: Some(42),
+            trace_context: None,
         };
         let result = q
             .process_with_retry(job, |_j| {
@@ -881,6 +934,7 @@ mod tests {
             payload: "{}".into(),
             attempts: 0,
             ledger: None,
+            trace_context: None,
         };
         assert!(q.enqueue(job.clone()));
         q.record_success(&job);
