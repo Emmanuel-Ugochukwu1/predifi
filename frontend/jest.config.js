@@ -12,6 +12,8 @@ const customJestConfig = {
     "^@/(.*)$": "<rootDir>/$1",
   },
   testMatch: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)"],
+  // Playwright specs live under visual/ and are run by Playwright, not Jest.
+  testPathIgnorePatterns: ["/node_modules/", "<rootDir>/visual/"],
 
   // ── Coverage (Issue #1812) ────────────────────────────────────────────────
   //

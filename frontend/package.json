@@ -9,6 +9,9 @@
     "lint": "next lint",
     "test": "jest",
     "test:coverage": "jest --coverage",
+    "build:visual": "next build --no-lint",
+    "test:visual": "playwright test --config visual/playwright.config.ts",
+    "test:visual:update": "playwright test --config visual/playwright.config.ts --update-snapshots",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -30,6 +33,7 @@
     "tailwind-merge": "^2.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.1.0",
     "@testing-library/user-event": "^14.5.2",
