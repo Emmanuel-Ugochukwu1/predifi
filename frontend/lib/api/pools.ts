@@ -16,8 +16,7 @@
  * Configurable per environment via `NEXT_PUBLIC_API_BASE_URL`; falls back to
  * the local backend default so the dashboard works out of the box in dev.
  */
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000";
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000";
 
 /** WebSocket base derived from the HTTP API base. */
 export function wsBaseUrl(): string {
@@ -27,7 +26,17 @@ export function wsBaseUrl(): string {
   return `ws://${http}`;
 }
 
-/** A single prediction-market pool. */
+/**
+ * A single prediction-market pool.
+ *
+ * Field ownership (see `docs/data-ownership.md`):
+ * - `total_stake` — authoritative on-chain (pool contract); the indexer mirrors
+ *   it and the API serves the mirrored value. Freshness: eventual (indexer lag).
+ * - `state` / `result` / `end_time` — lifecycle fields owned by the chain; the
+ *   API is a read-through mirror and must never invent transitions.
+ * - `odds` (see {@link PoolDetail}) — derived by the backend from on-chain
+ *   stakes; treat as a price snapshot, not a source of truth.
+ */
 export interface Pool {
   pool_id: number;
   name: string;
@@ -44,11 +53,49 @@ export interface Pool {
   token: string;
   /** Settled outcome, or `null` while the pool is still open. */
   result: string | null;
+  /**
+   * Stable semantic identifier of the settled outcome, or `null` while the
+   * pool is still open. Decoupled from positional outcome indexes so that
+   * outcome identity survives reordering or re-indexing.
+   */
+  result_outcome_id?: string | null;
+  /** Optional market description. */
+  description?: string;
+  /**
+   * Claim deadline as a Unix timestamp (seconds). After this deadline,
+   * unclaimed funds become eligible for the governance-approved residual
+   * sweep. Absent when the backend does not report a deadline.
+   */
+  claim_deadline?: number | null;
+  /**
+   * Whether the pool was emergency-cancelled. When `true`, all participants
+   * are compensated per the emergency-cancellation semantics (refunds, fees,
+   * and referrals) and the pool cannot be settled normally.
+   */
+  emergency_cancelled?: boolean;
+  /**
+   * When the indexer last mirrored this pool's on-chain state, as an ISO
+   * timestamp. Absent when the backend doesn't report it (e.g. the indexer
+   * is unreachable) — the UI must treat that as "freshness unavailable",
+   * never as "fresh".
+   */
+  indexed_at?: string | null;
 }
 
-/** Per-outcome stake and implied odds from `GET /api/v1/pools/:id`. */
+/**
+ * Per-outcome stake and implied odds from `GET /api/v1/pools/:id`.
+ *
+ * `stake` is the chain-authoritative per-outcome balance mirrored by the
+ * indexer; `odds` is a backend-derived price. When the two disagree with the
+ * chain, the chain wins and the UI must show the on-chain stake.
+ *
+ * `outcome_id` is the stable semantic identifier for the outcome; `outcome`
+ * is the legacy positional index retained for backwards compatibility.
+ */
 export interface OutcomeOdds {
   outcome: number;
+  /** Stable semantic identifier for this outcome (canonical encoding). */
+  outcome_id?: string;
   stake: number;
   odds: number;
 }
@@ -57,8 +104,103 @@ export interface OutcomeOdds {
 export interface PoolDetail extends Pool {
   odds: OutcomeOdds[];
   outcome_descriptions?: string[];
+  /** Stable semantic identifiers for each outcome, in positional order. */
+  outcome_ids?: string[];
   /** Prediction count derived client-side from live WS updates when available. */
   prediction_count?: number;
+}
+
+/**
+ * Compensation breakdown for an emergency-cancelled pool.
+ *
+ * Every participant is made whole atomically: principal is refunded, fees
+ * are returned, and referral rewards are settled. The sum of all compensation
+ * components must equal the pool's escrowed total (conservation invariant).
+ */
+export interface EmergencyCancellationCompensation {
+  pool_id: number;
+  /** Total principal refunded across all participants, in base units. */
+  refunded_principal: number;
+  /** Total fees returned across all participants, in base units. */
+  refunded_fees: number;
+  /** Total referral rewards settled, in base units. */
+  referral_rewards: number;
+  /** Total escrowed amount conserved by the cancellation, in base units. */
+  total_conserved: number;
+  /** When the cancellation was executed, as an ISO timestamp. */
+  cancelled_at: string;
+  /** Transaction hash of the cancellation, when available. */
+  tx_hash?: string | null;
+}
+
+/** Response body of `GET /api/v1/pools/:id/emergency-cancellation`. */
+export interface EmergencyCancellationResponse {
+  pool_id: number;
+  cancelled: boolean;
+  compensation: EmergencyCancellationCompensation | null;
+}
+
+/**
+ * Residual (unclaimed) funds disposition for a pool past its claim deadline.
+ *
+ * `swept` is `true` once the governance-approved sweep has moved residual
+ * funds; `residual_amount` is the unclaimed balance in base units.
+ */
+export interface ResidualFundsDisposition {
+  pool_id: number;
+  claim_deadline: number | null;
+  residual_amount: number;
+  swept: boolean;
+  swept_at?: string | null;
+  sweep_tx_hash?: string | null;
+  /** Recipient of swept funds (e.g. treasury address), when swept. */
+  sweep_recipient?: string | null;
+}
+
+/** Response body of `GET /api/v1/pools/:id/residual-funds`. */
+export interface ResidualFundsResponse {
+  pool_id: number;
+  disposition: ResidualFundsDisposition;
+}
+
+/**
+ * A single entry in the contract capability registry.
+ *
+ * Derived from the exact release artifact so integrations can verify that
+ * the deployed code matches the expected version and feature set.
+ */
+export interface CapabilityEntry {
+  /** Versioned entry point name, e.g. `"claim"` or `"emergency_cancel"`. */
+  entry_point: string;
+  /** Semantic version of the entry point contract. */
+  version: string;
+  /** Whether the entry point is available on the deployed code. */
+  enabled: boolean;
+  /** Optional feature flags supported by this entry point. */
+  features?: string[];
+}
+
+/** Limits published by the capability registry. */
+export interface CapabilityLimits {
+  max_outcomes?: number;
+  max_claim_deadline_extension_seconds?: number;
+  min_stake?: number;
+  max_stake?: number;
+  [key: string]: number | undefined;
+}
+
+/** Response body of `GET /api/v1/capabilities`. */
+export interface CapabilityRegistry {
+  /** Contract/release version the registry was derived from. */
+  contract_version: string;
+  /** Hash of the exact release artifact, used to reject mismatched code. */
+  artifact_hash: string;
+  /** Versioned entry points exposed by the deployed contract. */
+  entry_points: CapabilityEntry[];
+  /** Published limits for integrations. */
+  limits: CapabilityLimits;
+  /** Optional features supported by the deployed contract. */
+  optional_features?: string[];
 }
 
 /** Response body of `GET /api/v1/pools`. */
@@ -84,6 +226,8 @@ export interface PoolsQuery {
   status?: "active" | "closed" | "settled";
   limit?: number;
   offset?: number;
+  /** Filter by pool creator (Stellar address). */
+  creator?: string;
 }
 
 /**
@@ -100,6 +244,7 @@ export function poolsUrl(query: PoolsQuery = {}): string {
   if (query.status) params.set("status", query.status);
   if (query.limit != null) params.set("limit", String(query.limit));
   if (query.offset != null) params.set("offset", String(query.offset));
+  if (query.creator) params.set("creator", query.creator);
 
   const qs = params.toString();
   return `${API_BASE_URL}/api/v1/pools${qs ? `?${qs}` : ""}`;
@@ -296,6 +441,10 @@ export async function fetchPoolDetail(url: string, timeout?: number): Promise<Po
       ? Math.floor(new Date(rawEnd).getTime() / 1000)
       : Number(rawEnd ?? 0);
 
+  // Fallback contract: a missing `odds` array means "no price data yet" and is
+  // surfaced as an empty list rather than `undefined`, so consumers never have
+  // to branch on presence. Balances (`total_stake`, per-outcome `stake`) are
+  // never defaulted — a missing balance is a contract violation, not zero.
   return {
     ...pool,
     end_time: endTime,
@@ -311,11 +460,793 @@ export async function fetchPoolById(id: string | number, timeout?: number): Prom
   return fetchPoolDetail(poolDetailUrl(id), timeout);
 }
 
-/** Live event pushed over `/api/v1/ws`. */
+/** Cache key / URL for a pool's emergency-cancellation compensation. */
+export function emergencyCancellationUrl(poolId: number | string): string {
+  return `${API_BASE_URL}/api/v1/pools/${poolId}/emergency-cancellation`;
+}
+
+/** Cache key / URL for a pool's residual-funds disposition. */
+export function residualFundsUrl(poolId: number | string): string {
+  return `${API_BASE_URL}/api/v1/pools/${poolId}/residual-funds`;
+}
+
+/** Cache key / URL for the contract capability registry. */
+export function capabilitiesUrl(): string {
+  return `${API_BASE_URL}/api/v1/capabilities`;
+}
+
+function normalizeEmergencyCompensation(raw: unknown): EmergencyCancellationCompensation | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const poolId = asFiniteNumber(obj.pool_id);
+  if (poolId == null) return null;
+
+  return {
+    pool_id: poolId,
+    refunded_principal: asFiniteNumber(obj.refunded_principal) ?? 0,
+    refunded_fees: asFiniteNumber(obj.refunded_fees) ?? 0,
+    referral_rewards: asFiniteNumber(obj.referral_rewards) ?? 0,
+    total_conserved: asFiniteNumber(obj.total_conserved) ?? 0,
+    cancelled_at: typeof obj.cancelled_at === "string" ? obj.cancelled_at : "",
+    tx_hash: typeof obj.tx_hash === "string" ? obj.tx_hash : null,
+  };
+}
+
+/**
+ * Fetch the emergency-cancellation compensation breakdown for a pool.
+ *
+ * @param url - A URL produced by {@link emergencyCancellationUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchEmergencyCancellation(
+  url: string,
+  timeout?: number,
+): Promise<EmergencyCancellationResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load emergency cancellation (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid emergency cancellation response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+
+  const poolId = asFiniteNumber(payload.pool_id);
+  if (poolId == null) {
+    throw new ApiError("Invalid emergency cancellation response shape", 500);
+  }
+
+  const rawCompensation = payload.compensation ?? payload;
+  const compensation = normalizeEmergencyCompensation(rawCompensation);
+
+  return {
+    pool_id: poolId,
+    cancelled: payload.cancelled === true || compensation !== null,
+    compensation,
+  };
+}
+
+/**
+ * Fetch the residual-funds disposition for a pool.
+ *
+ * @param url - A URL produced by {@link residualFundsUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchResidualFunds(
+  url: string,
+  timeout?: number,
+): Promise<ResidualFundsResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load residual funds (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid residual funds response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+  const dispositionRaw =
+    payload.disposition && typeof payload.disposition === "object"
+      ? (payload.disposition as Record<string, unknown>)
+      : payload;
+
+  const poolId = asFiniteNumber(dispositionRaw.pool_id ?? payload.pool_id);
+  if (poolId == null) {
+    throw new ApiError("Invalid residual funds response shape", 500);
+  }
+
+  return {
+    pool_id: poolId,
+    disposition: {
+      pool_id: poolId,
+      claim_deadline: asFiniteNumber(dispositionRaw.claim_deadline),
+      residual_amount: asFiniteNumber(dispositionRaw.residual_amount) ?? 0,
+      swept: dispositionRaw.swept === true,
+      swept_at: typeof dispositionRaw.swept_at === "string" ? dispositionRaw.swept_at : null,
+      sweep_tx_hash:
+        typeof dispositionRaw.sweep_tx_hash === "string" ? dispositionRaw.sweep_tx_hash : null,
+      sweep_recipient:
+        typeof dispositionRaw.sweep_recipient === "string"
+          ? dispositionRaw.sweep_recipient
+          : null,
+    },
+  };
+}
+
+function normalizeCapabilityEntry(raw: unknown): CapabilityEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.entry_point !== "string" || obj.entry_point === "") return null;
+
+  return {
+    entry_point: obj.entry_point,
+    version: typeof obj.version === "string" ? obj.version : "",
+    enabled: obj.enabled !== false,
+    features: Array.isArray(obj.features)
+      ? obj.features.filter((f): f is string => typeof f === "string")
+      : undefined,
+  };
+}
+
+/**
+ * Fetch the contract capability registry.
+ *
+ * Integrations should compare `artifact_hash` against the expected release
+ * artifact and reject mismatched deployed code.
+ *
+ * @param url - A URL produced by {@link capabilitiesUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchCapabilities(
+  url: string,
+  timeout?: number,
+): Promise<CapabilityRegistry> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load capability registry (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid capability registry response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+
+  if (typeof payload.contract_version !== "string" || typeof payload.artifact_hash !== "string") {
+    throw new ApiError("Invalid capability registry response shape", 500);
+  }
+
+  const rawEntries = Array.isArray(payload.entry_points) ? payload.entry_points : [];
+  const entry_points = rawEntries
+    .map(normalizeCapabilityEntry)
+    .filter((e): e is CapabilityEntry => e !== null);
+
+  const limits: CapabilityLimits = {};
+  if (payload.limits && typeof payload.limits === "object") {
+    for (const [key, value] of Object.entries(payload.limits as Record<string, unknown>)) {
+      const numeric = asFiniteNumber(value);
+      if (numeric != null) limits[key] = numeric;
+    }
+  }
+
+  return {
+    contract_version: payload.contract_version,
+    artifact_hash: payload.artifact_hash,
+    entry_points,
+    limits,
+    optional_features: Array.isArray(payload.optional_features)
+      ? payload.optional_features.filter((f): f is string => typeof f === "string")
+      : undefined,
+  };
+}
+
+/**
+ * Live event pushed over `/api/v1/ws`.
+ *
+ * Live events are a *hint*, not a source of truth: they may arrive out of
+ * order or be dropped. Consumers must reconcile against the next API/chain
+ * read (see `docs/data-ownership.md` → "Conflict behavior").
+ */
 export interface PoolLiveEvent {
   type: string;
   pool_id: number;
   user_address?: string;
   outcome?: number;
+  /** Stable semantic identifier of the outcome, when the event references one. */
+  outcome_id?: string;
   amount?: number;
+}
+
+/**
+ * Kinds of market activity surfaced in the timeline.
+ *
+ * These are *indexed* events: they describe what the indexer observed on
+ * chain, not authoritative contract state. The UI must present them as a
+ * chronological activity log and never treat them as a substitute for a
+ * fresh chain read (see `docs/data-ownership.md`).
+ */
+export type MarketEventType =
+  | "creation"
+  | "trade"
+  | "close"
+  | "resolution"
+  | "claim"
+  | "emergency_cancellation"
+  | "residual_sweep";
+
+/** Event types the timeline knows how to render. */
+export const MARKET_EVENT_TYPES: readonly MarketEventType[] = [
+  "creation",
+  "trade",
+  "close",
+  "resolution",
+  "claim",
+  "emergency_cancellation",
+  "residual_sweep",
+];
+
+/**
+ * A single normalized market activity event.
+ *
+ * Optional fields are normalized to `null` (never `undefined`) so consumers
+ * can branch on presence without worrying about missing keys. `timestamp` is
+ * the *source* timestamp (when the chain event occurred), not when the
+ * indexer observed it.
+ */
+export interface MarketEvent {
+  /** Event kind, or `null` when the backend reports an unsupported type. */
+  type: MarketEventType | null;
+  /** Raw type string as reported by the backend (useful for debugging). */
+  raw_type: string;
+  pool_id: number;
+  /** Canonical chain identity: transaction hash + log/event index. */
+  tx_hash: string;
+  event_index: number;
+  /** Source timestamp as a Unix timestamp (seconds). */
+  timestamp: number;
+  /** Actor address, when the event has one. */
+  user_address: string | null;
+  /** Outcome index, when the event references one. */
+  outcome: number | null;
+  /** Stable semantic identifier of the outcome, when the event references one. */
+  outcome_id: string | null;
+  /** Amount in the token's base units, when the event carries one. */
+  amount: number | null;
+  /** Ledger/block number, when reported. */
+  block_number: number | null;
+}
+
+/** Response body of `GET /api/v1/pools/:id/events`. */
+export interface MarketEventsResponse {
+  events: MarketEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** Query parameters accepted by `GET /api/v1/pools/:id/events`. */
+export interface MarketEventsQuery {
+  limit?: number;
+  offset?: number;
+}
+
+/** Cache key / URL for a pool's activity timeline. */
+export function marketEventsUrl(poolId: number | string, query: MarketEventsQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.limit != null) params.set("limit", String(query.limit));
+  if (query.offset != null) params.set("offset", String(query.offset));
+  const qs = params.toString();
+  return `${API_BASE_URL}/api/v1/pools/${poolId}/events${qs ? `?${qs}` : ""}`;
+}
+
+/** Canonical identity of an event on chain. */
+export function marketEventKey(event: Pick<MarketEvent, "tx_hash" | "event_index">): string {
+  return `${event.tx_hash}:${event.event_index}`;
+}
+
+function asFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function asTimestamp(value: unknown): number {
+  const numeric = asFiniteNumber(value);
+  if (numeric != null) {
+    // Heuristic: values that look like milliseconds are normalized to seconds.
+    return numeric > 1e12 ? Math.floor(numeric / 1000) : Math.floor(numeric);
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return Math.floor(parsed / 1000);
+  }
+  return 0;
+}
+
+function normalizeEventType(value: unknown): MarketEventType | null {
+  if (typeof value !== "string") return null;
+  const lower = value.toLowerCase();
+  return (MARKET_EVENT_TYPES as readonly string[]).includes(lower)
+    ? (lower as MarketEventType)
+    : null;
+}
+
+/**
+ * Normalize a raw event payload from the backend.
+ *
+ * Returns `null` when the payload lacks the canonical chain identity
+ * (`tx_hash` + `event_index`) — such an event cannot be deduplicated or
+ * ordered reliably and is dropped rather than guessed at.
+ */
+export function normalizeMarketEvent(raw: unknown): MarketEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+
+  const txHash =
+    typeof obj.tx_hash === "string"
+      ? obj.tx_hash
+      : typeof obj.transaction_hash === "string"
+        ? obj.transaction_hash
+        : null;
+  const eventIndex = asFiniteNumber(obj.event_index ?? obj.log_index ?? obj.index);
+  const poolId = asFiniteNumber(obj.pool_id);
+
+  if (!txHash || eventIndex == null || poolId == null) return null;
+
+  const rawType = typeof obj.type === "string" ? obj.type : "";
+
+  return {
+    type: normalizeEventType(rawType),
+    raw_type: rawType,
+    pool_id: poolId,
+    tx_hash: txHash,
+    event_index: eventIndex,
+    timestamp: asTimestamp(obj.timestamp ?? obj.block_time ?? obj.created_at),
+    user_address: typeof obj.user_address === "string" ? obj.user_address : null,
+    outcome: asFiniteNumber(obj.outcome),
+    outcome_id: typeof obj.outcome_id === "string" ? obj.outcome_id : null,
+    amount: asFiniteNumber(obj.amount),
+    block_number: asFiniteNumber(obj.block_number),
+  };
+}
+
+/**
+ * Deduplicate and order events for the timeline.
+ *
+ * - Duplicates are collapsed by canonical chain identity
+ *   ({@link marketEventKey}); the first occurrence wins.
+ * - Events are sorted by source timestamp ascending, with `tx_hash` and
+ *   `event_index` as stable tie-breakers so the order is deterministic and
+ *   consistent across pagination boundaries.
+ */
+export function mergeMarketEvents(events: readonly MarketEvent[]): MarketEvent[] {
+  const seen = new Set<string>();
+  const unique: MarketEvent[] = [];
+  for (const event of events) {
+    const key = marketEventKey(event);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(event);
+  }
+
+  return unique.sort((a, b) => {
+    if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+    if (a.tx_hash !== b.tx_hash) return a.tx_hash < b.tx_hash ? -1 : 1;
+    return a.event_index - b.event_index;
+  });
+}
+
+/** Type guard for a normalized event payload. */
+function isMarketEventsResponse(obj: unknown): obj is { events: unknown[] } {
+  if (!obj || typeof obj !== "object") return false;
+  const body = obj as Record<string, unknown>;
+  return Array.isArray(body.events);
+}
+
+/**
+ * Fetch a page of a pool's activity timeline.
+ *
+ * Raw events are normalized, deduplicated by canonical chain identity, and
+ * sorted by source timestamp. Callers paginating through results should merge
+ * pages with {@link mergeMarketEvents} to keep ordering stable across page
+ * boundaries.
+ *
+ * @param url - A URL produced by {@link marketEventsUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchMarketEvents(
+  url: string,
+  timeout?: number,
+): Promise<MarketEventsResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load market events (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+
+  if (!isMarketEventsResponse(body)) {
+    throw new ApiError("Invalid market events response shape", 500);
+  }
+
+  const normalized = body.events
+    .map(normalizeMarketEvent)
+    .filter((event): event is MarketEvent => event !== null);
+
+  const record = body as Record<string, unknown>;
+  const total = asFiniteNumber(record.total) ?? normalized.length;
+  const limit = asFiniteNumber(record.limit) ?? normalized.length;
+  const offset = asFiniteNumber(record.offset) ?? 0;
+
+  return {
+    events: mergeMarketEvents(normalized),
+    total,
+    limit,
+    offset,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Editorial collections                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A single revision of an editorial collection.
+ *
+ * Collections are *versioned* lists of canonical market IDs. Each revision
+ * records who edited it (`editor`) and when (`updated_at`), so the update
+ * history is auditable. Ordering within `market_ids` is editorial: it is the
+ * display order and must be preserved verbatim — it never changes protocol
+ * state or market rankings.
+ */
+export interface CollectionRevision {
+  /** Monotonically increasing revision number (1-based). */
+  version: number;
+  /** Canonical market IDs in editorial display order. */
+  market_ids: number[];
+  /** Editor attribution (e.g. a Stellar address or editorial handle). */
+  editor: string;
+  /** When this revision was published, as an ISO timestamp. */
+  updated_at: string;
+  /** Optional human-readable note describing the change. */
+  note?: string | null;
+}
+
+/**
+ * A public editorial collection of markets.
+ *
+ * `revisions` is ordered oldest-first; the last entry is the current revision.
+ * `current` mirrors that last revision for convenience.
+ */
+export interface Collection {
+  /** Stable, URL-safe identifier. */
+  slug: string;
+  title: string;
+  description?: string | null;
+  /** Current revision number. */
+  version: number;
+  /** Canonical market IDs of the current revision, in editorial order. */
+  market_ids: number[];
+  /** Full update history, oldest-first. */
+  revisions: CollectionRevision[];
+}
+
+/** Response body of `GET /api/v1/collections`. */
+export interface CollectionsResponse {
+  collections: Collection[];
+  total: number;
+}
+
+/** Query parameters accepted by `GET /api/v1/collections`. */
+export interface CollectionsQuery {
+  limit?: number;
+  offset?: number;
+}
+
+/** Cache key / URL for the public collections list. */
+export function collectionsUrl(query: CollectionsQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.limit != null) params.set("limit", String(query.limit));
+  if (query.offset != null) params.set("offset", String(query.offset));
+  const qs = params.toString();
+  return `${API_BASE_URL}/api/v1/collections${qs ? `?${qs}` : ""}`;
+}
+
+/**
+ * Cache key / URL for a single collection.
+ *
+ * When `version` is provided the URL pins that specific revision, so SWR
+ * caches each revision separately and history views stay stable.
+ */
+export function collectionUrl(slug: string, version?: number): string {
+  const base = `${API_BASE_URL}/api/v1/collections/${encodeURIComponent(slug)}`;
+  return version != null ? `${base}?version=${version}` : base;
+}
+
+function normalizeCollectionRevision(raw: unknown): CollectionRevision | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const version = asFiniteNumber(obj.version);
+  if (version == null || !Array.isArray(obj.market_ids)) return null;
+
+  const marketIds = obj.market_ids
+    .map((id) => asFiniteNumber(id))
+    .filter((id): id is number => id != null);
+
+  return {
+    version,
+    market_ids: marketIds,
+    editor: typeof obj.editor === "string" ? obj.editor : "",
+    updated_at: typeof obj.updated_at === "string" ? obj.updated_at : "",
+    note: typeof obj.note === "string" ? obj.note : null,
+  };
+}
+
+/**
+ * Normalize a raw collection payload.
+ *
+ * Revisions are sorted by version ascending so the update history is
+ * deterministic regardless of backend ordering. When the payload omits
+ * `revisions`, the current `market_ids` are treated as a single revision.
+ * Returns `null` when the payload lacks a `slug`.
+ */
+export function normalizeCollection(raw: unknown): Collection | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.slug !== "string" || obj.slug === "") return null;
+
+  const rawRevisions = Array.isArray(obj.revisions) ? obj.revisions : [];
+  const revisions = rawRevisions
+    .map(normalizeCollectionRevision)
+    .filter((rev): rev is CollectionRevision => rev !== null)
+    .sort((a, b) => a.version - b.version);
+
+  const currentMarketIds = Array.isArray(obj.market_ids)
+    ? obj.market_ids.map((id) => asFiniteNumber(id)).filter((id): id is number => id != null)
+    : [];
+
+  const latest = revisions.length > 0 ? revisions[revisions.length - 1] : null;
+  const marketIds = currentMarketIds.length > 0 ? currentMarketIds : (latest?.market_ids ?? []);
+  const version = asFiniteNumber(obj.version) ?? latest?.version ?? 1;
+
+  return {
+    slug: obj.slug,
+    title: typeof obj.title === "string" ? obj.title : obj.slug,
+    description: typeof obj.description === "string" ? obj.description : null,
+    version,
+    market_ids: marketIds,
+    revisions,
+  };
+}
+
+/**
+ * Resolve a collection against the set of currently available markets.
+ *
+ * Unavailable markets are removed gracefully: the remaining IDs keep their
+ * editorial order, and the dropped IDs are reported so the UI can note them
+ * without failing the whole collection.
+ */
+export function resolveCollectionMarkets(
+  collection: Pick<Collection, "market_ids">,
+  availableMarketIds: Iterable<number>,
+): { market_ids: number[]; missing_market_ids: number[] } {
+  const available = new Set(availableMarketIds);
+  const market_ids: number[] = [];
+  const missing_market_ids: number[] = [];
+  for (const id of collection.market_ids) {
+    if (available.has(id)) market_ids.push(id);
+    else missing_market_ids.push(id);
+  }
+  return { market_ids, missing_market_ids };
+}
+
+/**
+ * Fetch the public list of editorial collections.
+ *
+ * @param url - A URL produced by {@link collectionsUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchCollections(
+  url: string,
+  timeout?: number,
+): Promise<CollectionsResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load collections (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid collections response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const rawList = Array.isArray(record.collections)
+    ? record.collections
+    : Array.isArray(record.data)
+      ? record.data
+      : null;
+  if (!rawList) {
+    throw new ApiError("Invalid collections response shape", 500);
+  }
+
+  const collections = rawList
+    .map(normalizeCollection)
+    .filter((c): c is Collection => c !== null);
+
+  return {
+    collections,
+    total: asFiniteNumber(record.total) ?? collections.length,
+  };
+}
+
+/**
+ * Fetch a single collection, optionally pinned to a specific revision.
+ *
+ * @param url - A URL produced by {@link collectionUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchCollection(url: string, timeout?: number): Promise<Collection> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load collection (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  const payload =
+    body && typeof body === "object" && "data" in body && body.data ? body.data : body;
+
+  const collection = normalizeCollection(payload);
+  if (!collection) {
+    throw new ApiError("Invalid collection response shape", 500);
+  }
+  return collection;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Public participation statistics                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A thresholded aggregate statistic.
+ *
+ * Only aggregates whose cohort size meets the privacy threshold are published;
+ * cohorts below the threshold are suppressed (`suppressed: true`) and carry no
+ * value. `denominator` documents what the aggregate is computed over and
+ * `sampled_at` records the sampling time (ISO timestamp).
+ */
+export interface ParticipationStat {
+  /** Stable metric key, e.g. `"unique_participants"`. */
+  metric: string;
+  /** Aggregate value, or `null` when the cohort was suppressed. */
+  value: number | null;
+  /** Whether the cohort fell below the privacy threshold. */
+  suppressed: boolean;
+  /** Documented denominator the aggregate is computed over. */
+  denominator: string;
+  /** Sampling time as an ISO timestamp. */
+  sampled_at: string;
+}
+
+/**
+ * Public participation statistics payload.
+ *
+ * Contains only thresholded aggregates — never wallet-level records. The
+ * `privacy_threshold` documents the minimum cohort size used for suppression.
+ */
+export interface ParticipationStats {
+  stats: ParticipationStat[];
+  /** Minimum cohort size required before an aggregate is published. */
+  privacy_threshold: number;
+  /** Sampling time for the whole payload, as an ISO timestamp. */
+  sampled_at: string;
+}
+
+/** Cache key / URL for public participation statistics. */
+export function participationStatsUrl(): string {
+  return `${API_BASE_URL}/api/v1/stats/participation`;
+}
+
+function normalizeParticipationStat(raw: unknown): ParticipationStat | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.metric !== "string" || obj.metric === "") return null;
+
+  const suppressed = obj.suppressed === true;
+  const value = suppressed ? null : asFiniteNumber(obj.value);
+
+  return {
+    metric: obj.metric,
+    value,
+    suppressed: suppressed || value == null,
+    denominator: typeof obj.denominator === "string" ? obj.denominator : "",
+    sampled_at: typeof obj.sampled_at === "string" ? obj.sampled_at : "",
+  };
+}
+
+/**
+ * Fetch opt-in public participation statistics.
+ *
+ * Only thresholded aggregates are returned; cohorts below the privacy
+ * threshold are suppressed and carry no value. Raw wallet-level records are
+ * never exposed by this endpoint.
+ *
+ * @param url - A URL produced by {@link participationStatsUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchParticipationStats(
+  url: string,
+  timeout?: number,
+): Promise<ParticipationStats> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load participation stats (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid participation stats response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const rawStats = Array.isArray(record.stats)
+    ? record.stats
+    : Array.isArray(record.data)
+      ? record.data
+      : null;
+  if (!rawStats) {
+    throw new ApiError("Invalid participation stats response shape", 500);
+  }
+
+  const stats = rawStats
+    .map(normalizeParticipationStat)
+    .filter((s): s is ParticipationStat => s !== null);
+
+  return {
+    stats,
+    privacy_threshold: asFiniteNumber(record.privacy_threshold) ?? 0,
+    sampled_at: typeof record.sampled_at === "string" ? record.sampled_at : "",
+  };
 }

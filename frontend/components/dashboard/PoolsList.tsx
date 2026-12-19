@@ -1,22 +1,40 @@
 "use client";
 
 import { useMemo, useState, useCallback } from "react";
-import { Card, CardContent, CardHeader, CardTitle, Skeleton, SearchBar } from "@/components/ui";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  ErrorState,
+  PartialDataBanner,
+  Skeleton,
+  SkeletonScreen,
+  SearchBar,
+} from "@/components/ui";
 import { cn } from "@/lib/utils";
+import { VirtualizedList } from "@/components/common/VirtualizedList";
+import { FreshnessIndicator } from "@/components/common/FreshnessIndicator";
 import { SearchResultHighlighter } from "@/components/search/SearchResultHighlighter";
 import { usePools } from "@/lib/hooks/usePools";
 import { useTags } from "@/lib/hooks/useTags";
 import type { Pool } from "@/lib/api/pools";
+import { searchMarketItems } from "@/lib/search/marketSearch";
 
 interface PoolsListProps {
   isLoading?: boolean;
   forceLoading?: boolean;
 }
 
-export function PoolsList({
-  isLoading = false,
-  forceLoading = false,
-}: PoolsListProps) {
+/**
+ * Fixed row height (content + bottom gap) used for virtualization. Pool
+ * names/categories/tags are truncated to a single line each so every row
+ * fits this height regardless of content.
+ */
+const POOL_ROW_HEIGHT = 108;
+
+export function PoolsList({ isLoading = false, forceLoading = false }: PoolsListProps) {
   const [query, setQuery] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const { tags: availableTags } = useTags();
@@ -25,6 +43,7 @@ export function PoolsList({
     total,
     isLoading: isPoolsLoading,
     isError,
+    isStale,
     refresh,
   } = usePools({
     status: "active",
@@ -40,22 +59,12 @@ export function PoolsList({
     );
   }, []);
   const filteredPools = useMemo(() => {
-    const normalizedQuery = query.toLowerCase();
-    if (!normalizedQuery) return pools;
-
-    return pools.filter(
-      (pool) =>
-        pool.name.toLowerCase().includes(normalizedQuery) ||
-        pool.category.toLowerCase().includes(normalizedQuery),
-    );
+    return searchMarketItems(pools, query);
   }, [pools, query]);
   const skeletonItems = useMemo(
     () =>
       Array.from({ length: 4 }).map((_, i) => (
-        <div
-          key={i}
-          className="flex items-center justify-between p-3 rounded-lg bg-zinc-900/50"
-        >
+        <div key={i} className="flex items-center justify-between p-3 rounded-lg bg-zinc-900/50">
           <div className="space-y-2">
             <Skeleton className="h-4 w-40" />
             <Skeleton className="h-3 w-24" />
@@ -72,7 +81,11 @@ export function PoolsList({
         <CardHeader>
           <Skeleton className="h-5 w-32" />
         </CardHeader>
-        <CardContent className="space-y-3">{skeletonItems}</CardContent>
+        <CardContent>
+          <SkeletonScreen label="Loading active pools" className="space-y-3">
+            {skeletonItems}
+          </SkeletonScreen>
+        </CardContent>
       </Card>
     );
   }
@@ -86,11 +99,7 @@ export function PoolsList({
             {total.toLocaleString()} active
           </span>
         </div>
-        <SearchBar
-          placeholder="Search pools…"
-          onSearch={handleSearch}
-          aria-label="Search pools"
-        />
+        <SearchBar placeholder="Search pools…" onSearch={handleSearch} aria-label="Search pools" />
         {availableTags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {availableTags.map((tag) => {
@@ -115,28 +124,44 @@ export function PoolsList({
           </div>
         )}
       </CardHeader>
-      <CardContent>
-        {isError ? (
-          <div className="flex flex-col items-center justify-center h-[300px] gap-3 text-zinc-500">
-            <p>Couldn&apos;t load pools.</p>
-            <button
-              type="button"
-              onClick={refresh}
-              className="text-sm font-medium text-[#37B7C3] hover:underline"
-            >
-              Try again
-            </button>
-          </div>
+      <CardContent className="space-y-3">
+        {isStale && (
+          <PartialDataBanner
+            message="Showing cached pools — the pool service is unreachable."
+            onRetry={refresh}
+          />
+        )}
+        {isError && !isStale ? (
+          <ErrorState
+            heading="Couldn't load active pools"
+            description="The pool service didn't respond. Check your connection and try again."
+            onRetry={refresh}
+            className="h-[300px] border-none bg-transparent py-0"
+          />
         ) : filteredPools.length === 0 ? (
-          <div className="flex items-center justify-center h-[300px] text-zinc-600">
-            <p>{query ? "No pools match your search." : "No active pools yet."}</p>
-          </div>
+          <EmptyState
+            heading={query ? "No pools match your search" : "No active pools yet"}
+            description={
+              query
+                ? `Nothing matched "${query}". Try a different name or category.`
+                : "New pools will appear here as soon as they open."
+            }
+            className="h-[300px] border-none bg-transparent py-0"
+          />
         ) : (
-          <div className="space-y-3">
-            {filteredPools.map((pool) => (
-              <PoolRow key={pool.pool_id} pool={pool} query={query} />
-            ))}
-          </div>
+          <VirtualizedList
+            items={filteredPools}
+            itemKey={(pool) => pool.pool_id}
+            rowHeight={POOL_ROW_HEIGHT}
+            height={Math.min(filteredPools.length * POOL_ROW_HEIGHT, 480)}
+            ariaLabel="Active pools"
+            className="space-y-3"
+            renderRow={(pool) => (
+              <div className="pb-3">
+                <PoolRow pool={pool} query={query} />
+              </div>
+            )}
+          />
         )}
       </CardContent>
     </Card>
@@ -145,12 +170,12 @@ export function PoolsList({
 
 function PoolRow({ pool, query }: { pool: Pool; query: string }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-lg bg-zinc-900/50 p-3">
+    <div className="flex h-24 items-center justify-between gap-3 overflow-hidden rounded-lg bg-zinc-900/50 p-3">
       <div className="min-w-0 space-y-1">
         <p className="truncate text-sm font-medium text-white">
           <SearchResultHighlighter text={pool.name} searchQuery={query} />
         </p>
-        <p className="text-xs text-zinc-500">
+        <p className="truncate text-xs text-zinc-500">
           <SearchResultHighlighter text={pool.category} searchQuery={query} />
           {" · "}
           {pool.total_stake.toLocaleString()} {pool.token}
@@ -160,6 +185,7 @@ function PoolRow({ pool, query }: { pool: Pool; query: string }) {
             {pool.tags.map((t) => `#${t}`).join(" ")}
           </p>
         )}
+        <FreshnessIndicator indexedAt={pool.indexed_at} />
       </div>
       <span className="shrink-0 rounded-full bg-emerald-400/10 px-3 py-1 text-xs font-medium capitalize text-emerald-400">
         {pool.state}

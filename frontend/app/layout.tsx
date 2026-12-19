@@ -1,8 +1,12 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import localFont from "next/font/local";
+import { getDirection } from "@/lib/rtl";
 import "./globals.css";
 import { SWRProvider } from "@/components/providers/SWRProvider";
 import { NetworkGuardProvider } from "@/components/providers/NetworkGuardProvider";
+import { DemoModeProvider } from "@/components/providers/DemoModeProvider";
+import { OnboardingWalkthrough } from "@/components/onboarding/OnboardingWalkthrough";
 import { ToastProvider, SkipLink, LiveRegionProvider } from "@/components/ui";
 import { WalletProvider, ThemeProvider } from "@/lib/context";
 
@@ -80,20 +84,28 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+// Nonces are generated per request; a statically cached shell cannot use them.
+export const dynamic = "force-dynamic";
+
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
+  // Read the locale the middleware or a cookie resolved for this request.
+  // Falls back to "en" (LTR) so the default experience is unchanged.
+  const locale = (await headers()).get("x-locale") ?? "en";
+  const dir = getDirection(locale);
   return (
-    <html lang="en">
+    <html lang={locale} dir={dir}>
       <head>
         {/* Preload critical hero images to improve LCP */}
         <link rel="preload" as="image" href="/swirl-pattern.webp" />
         <link rel="preload" as="image" href="/gradient.webp" />
 
         {/* Inline minimal critical CSS for hero to paint immediately */}
-        <style>{`.hero-critical{min-height:calc(100vh - 40px);display:flex;flex-direction:column;align-items:center;text-align:center}`}</style>
+        <style nonce={nonce}>{`.hero-critical{min-height:calc(100vh - 40px);display:flex;flex-direction:column;align-items:center;text-align:center}`}</style>
       </head>
       <body className={`antialiased text-sm ${dmMono.variable}`}>
         {/* First tab stop: lets keyboard users bypass the nav (WCAG 2.4.1) */}
@@ -103,7 +115,12 @@ export default function RootLayout({
             <ThemeProvider>
               <NetworkGuardProvider>
                 <LiveRegionProvider>
-                  <ToastProvider>{children}</ToastProvider>
+                  <DemoModeProvider>
+                    <ToastProvider>{children}</ToastProvider>
+                    {/* First-visit walkthrough: sample data only, never
+                        requests a wallet connection or signs anything. */}
+                    <OnboardingWalkthrough />
+                  </DemoModeProvider>
                 </LiveRegionProvider>
               </NetworkGuardProvider>
             </ThemeProvider>

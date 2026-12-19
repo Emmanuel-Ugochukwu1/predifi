@@ -19,6 +19,18 @@ export const POOL_CATEGORIES = [
 
 export type PoolCategory = (typeof POOL_CATEGORIES)[number];
 
+/** Stable IDs paired with display labels for governed category taxonomy. */
+export const POOL_CATEGORY_IDS: Record<PoolCategory, string> = {
+  Sports: "sports",
+  Crypto: "crypto",
+  Politics: "politics",
+  Entertainment: "entertainment",
+  Technology: "technology",
+  Finance: "finance",
+  Science: "science",
+  Other: "other",
+};
+
 /** Minimum stake denominations per token (display units, not stroops).
  * Frontend UX constraint. The contract enforces pool.min_stake > 0 in `constants.rs`.
  */
@@ -34,6 +46,33 @@ export const MAX_STAKE: Record<string, number> = {
   XLM: 1_000_000,
   STRK: 1_000_000,
 };
+
+/** Maximum length of a canonical outcome label (in Unicode code points).
+ * Source: contract `constants.rs` MAX_OUTCOME_DESCRIPTION_LEN = 128.
+ */
+export const MAX_OUTCOME_LABEL_LENGTH = 128;
+
+/**
+ * Canonical `OutcomeId` encoding for a market outcome label.
+ *
+ * Outcome identity is derived from the label itself rather than its position
+ * in the outcomes array, so reordering outcomes never changes identity.
+ * Encoding rules (must match the on-chain implementation):
+ *   1. Trim leading/trailing whitespace.
+ *   2. Collapse any internal run of whitespace to a single ASCII space.
+ *   3. Apply Unicode NFKC normalization.
+ *   4. Lowercase using locale-independent case folding.
+ *
+ * The result is a stable, human-readable identifier; uniqueness is enforced
+ * on this canonical form (not on the raw label).
+ */
+export function canonicalOutcomeId(label: string): string {
+  return label
+    .trim()
+    .replace(/\s+/g, " ")
+    .normalize("NFKC")
+    .toLowerCase();
+}
 
 /** Minimum number of outcomes a pool must define.
  * Source: contract `constants.rs` implicitly (binary markets minimum).
@@ -53,6 +92,12 @@ export interface CreatePoolFormValues {
   description: string;
   /** Category bucket this pool belongs to. */
   category: PoolCategory | "";
+  /** Source that will determine the market's outcome. */
+  source: string;
+  /** Start of the event window used for duplicate checks. */
+  eventWindowStart: string;
+  /** End of the event window used for duplicate checks. */
+  eventWindowEnd: string;
   /**
    * Labels for each possible outcome (e.g. `["Yes", "No"]` or
    * `["Team A", "Team B", "Draw"]`). Must contain between
@@ -123,21 +168,43 @@ export function validateCreatePool(
     errors.category = "Please select a category.";
   }
 
+  if (!values.source.trim()) {
+    errors.source = "Resolution source is required.";
+  } else if (values.source.trim().length > 512) {
+    errors.source = "Resolution source must be 512 characters or fewer.";
+  }
+
+  const eventWindowStart = Date.parse(values.eventWindowStart);
+  const eventWindowEnd = Date.parse(values.eventWindowEnd);
+  if (!values.eventWindowStart || Number.isNaN(eventWindowStart)) {
+    errors.eventWindowStart = "Event window start is required.";
+  }
+  if (!values.eventWindowEnd || Number.isNaN(eventWindowEnd)) {
+    errors.eventWindowEnd = "Event window end is required.";
+  } else if (!Number.isNaN(eventWindowStart) && eventWindowEnd < eventWindowStart) {
+    errors.eventWindowEnd = "Event window end must be at or after its start.";
+  }
+
   // ── outcomes ──────────────────────────────────────────────────────────────
   const outcomeErrors: (string | undefined)[] = values.outcomes.map(
     (outcome) => {
       const trimmed = outcome.trim();
       if (!trimmed) return "Outcome label is required.";
       // Source: contract `constants.rs` MAX_OUTCOME_DESCRIPTION_LEN = 128.
-      if (trimmed.length > 128) return "Must be 128 characters or fewer.";
+      if (Array.from(trimmed).length > MAX_OUTCOME_LABEL_LENGTH) {
+        return "Must be 128 characters or fewer.";
+      }
       return undefined;
     },
   );
 
-  const trimmedOutcomes = values.outcomes.map((o) => o.trim().toLowerCase());
-  trimmedOutcomes.forEach((outcome, index) => {
-    if (!outcome || outcomeErrors[index]) return;
-    const firstDuplicateIndex = trimmedOutcomes.indexOf(outcome);
+  // Uniqueness is enforced on the canonical OutcomeId encoding so that
+  // labels differing only by case, whitespace, or Unicode normalization
+  // cannot collide on-chain.
+  const canonicalOutcomes = values.outcomes.map((o) => canonicalOutcomeId(o));
+  canonicalOutcomes.forEach((outcomeId, index) => {
+    if (!outcomeId || outcomeErrors[index]) return;
+    const firstDuplicateIndex = canonicalOutcomes.indexOf(outcomeId);
     if (firstDuplicateIndex !== index) {
       outcomeErrors[index] = "Outcome labels must be unique.";
     }

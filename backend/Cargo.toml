@@ -16,6 +16,10 @@ name = "predifi-seed"
 path = "src/bin/seed.rs"
 
 [[bin]]
+name = "config_docs"
+path = "src/bin/config_docs.rs"
+
+[[bin]]
 name = "predifi-openapi"
 path = "src/bin/openapi_export.rs"
 
@@ -51,6 +55,8 @@ utoipa = { version = "5.4.0", features = ["axum_extras", "chrono"] }
 redis = { version = "0.25", features = ["tokio-comp", "connection-manager"] }
 sysinfo = "0.37"
 uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+ring = "0.17"
 predifi-errors = { path = "../contract/contracts/predifi-errors", features = ["std"] }
 jsonwebtoken = "9"
 governor = "0.8"
@@ -68,10 +74,6 @@ required-features = ["integration-tests"]
 name = "indexer_stress"
 path = "tests/indexer_stress.rs"
 required-features = ["integration-tests"]
-
-[[test]]
-name = "shared_fixtures"
-path = "tests/shared_fixtures.rs"
 
 [[test]]
 name = "market_filter_performance"

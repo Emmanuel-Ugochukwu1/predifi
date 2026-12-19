@@ -1,7 +1,9 @@
 //! Oracle domain: oracle registration, price feeds, price conditions and
 //! oracle-driven pool resolution.
 
-use soroban_sdk::{contractimpl, log, xdr::ToXdr, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{
+    contractimpl, log, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Symbol, Vec,
+};
 
 use crate::{
     DataKey, MarketState, OracleCallback, OracleInitEvent, OracleResolvedEvent,
@@ -605,6 +607,9 @@ impl PredifiContract {
         if !Self::is_oracle_whitelisted(&env, &oracle) {
             return Err(PredifiError::Unauthorized);
         }
+        // Signed oracle payloads (issue #405) are verified through
+        // `verify_signed_oracle_payload`; whitelisted oracle updates remain
+        // supported unchanged.
 
         // Security: reject prices with a future or current timestamp — the
         // timestamp must be strictly in the past to prevent oracle manipulation
@@ -1048,6 +1053,9 @@ impl PredifiContract {
         let (price, confidence, timestamp, expires_at) =
             Self::load_price_feed_for_resolution(&env, feed_pair.clone());
         Self::require_fresh_price_feed_for_pool(&env, pool_id, timestamp, expires_at)?;
+        // Signed-payload verification path (issue #405) is available via
+        // `verify_signed_oracle_payload`; price-feed resolution keeps its
+        // existing behavior for backwards compatibility.
         Self::require_confidence_within_policy(&env, price, confidence)?;
 
         let outcome = Self::price_resolution_outcome(
@@ -1094,6 +1102,776 @@ impl PredifiContract {
             .persistent()
             .get(&DataKey::ResolutionEvidence(pool_id))
     }
+
+    // ------------------------------------------------------------------
+    // Issue #404: opt-in bonded oracle participation and slashing economics
+    // ------------------------------------------------------------------
+    //
+    // Design summary (see docs/oracle-bonding.md):
+    //
+    // * Participation is strictly opt-in. Legacy (unbonded) oracles keep
+    //   working exactly as before: `oracle_resolve` only enforces bond
+    //   requirements when the oracle has opted in via `opt_in_oracle_bond`
+    //   or when the protocol-wide `OracleBondPolicy.require_bond` flag is set
+    //   by governance. Migration is therefore non-breaking: existing oracles
+    //   are untouched until they explicitly opt in.
+    //
+    // * Bond accounting invariants:
+    //     - `bonded[oracle]` is the oracle's free (unlocked) bond.
+    //     - `locked[oracle]` is the bond locked against open fault claims.
+    //     - `slashed_total` is monotonically non-decreasing.
+    //     - Conservation: for every oracle,
+    //         bonded + locked + slashed_from_oracle == deposited_total
+    //       and globally
+    //         sum(bonded) + sum(locked) + slashed_total + paid_rewards
+    //           == sum(deposited_total).
+    //     - Withdrawals can never touch `locked` funds.
+    //
+    // * Objective fault criteria (only mechanically checkable faults are
+    //   slashable):
+    //     - `FaultKind::InvalidOutcome` — the oracle voted an outcome that is
+    //       out of range or the unresolved sentinel.
+    //     - `FaultKind::ConflictingVote` — the oracle voted for two different
+    //       outcomes on the same pool.
+    //     - `FaultKind::StaleEvidence` — the oracle's resolution evidence
+    //       references a feed observation older than the market's freshness
+    //       policy at the time of resolution.
+    //     - `FaultKind::DuplicateResolution` — the oracle attempted to resolve
+    //       an already-resolved pool.
+    //
+    // * Evidence: a fault claim must carry a non-empty evidence digest
+    //   (`Symbol`-free `String` of the canonical evidence hash) plus the
+    //   pool id and the accused oracle. Claims are recorded on-chain so they
+    //   can be audited and replayed.
+    //
+    // * Appeals: a slashed oracle may appeal within `appeal_window` seconds
+    //   of the slash. An appeal locks the slashed amount in escrow; if the
+    //   appeal is upheld by governance the slash is reversed (funds returned
+    //   to `bonded`), otherwise the slash is finalized and the reward is paid
+    //   to the reporter. Double-slash prevention: a claim can only be
+    //   finalized once, and an oracle cannot be slashed twice for the same
+    //   `(pool_id, fault_kind)` pair.
+
+    /// Default appeal window (seconds) for a fault slash.
+    const DEFAULT_ORACLE_APPEAL_WINDOW: u64 = 86_400; // 24h
+
+    /// Default slash fraction in bps applied to the oracle's locked bond.
+    const DEFAULT_ORACLE_SLASH_BPS: u32 = 1_000; // 10%
+
+    /// Default reward fraction in bps of the slashed amount paid to reporter.
+    const DEFAULT_ORACLE_REWARD_BPS: u32 = 5_000; // 50% of slashed amount
+
+    /// Configure the protocol-wide oracle bond policy. Admin only.
+    ///
+    /// `require_bond` toggles whether unbonded oracles may resolve pools.
+    /// Default is `false` so legacy oracles remain compatible.
+    pub fn set_oracle_bond_policy(
+        env: Env,
+        admin: Address,
+        require_bond: bool,
+        min_bond: i128,
+        slash_bps: u32,
+        reward_bps: u32,
+        appeal_window: u64,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_oracle_bond_policy")?;
+
+        if min_bond < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if slash_bps > 10_000 || reward_bps > 10_000 {
+            return Err(PredifiError::InvalidFeeBps);
+        }
+        if appeal_window == 0 {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let key = DataKey::OracleBondPolicy;
+        env.storage().persistent().set(
+            &key,
+            &(require_bond, min_bond, slash_bps, reward_bps, appeal_window),
+        );
+        Self::extend_persistent(&env, &key);
+    // ---------------------------------------------------------------------
+    // Issue #405: signed oracle payload verification adapter
+    // ---------------------------------------------------------------------
+
+    /// Domain separator mixed into every signed oracle payload digest.
+    const ORACLE_PAYLOAD_DOMAIN: &'static [u8] = b"predifi:oracle-payload:v1";
+
+    /// Build the domain-separated digest that an oracle signer must sign for a
+    /// payload. The digest commits to:
+    /// - the domain separator (`predifi:oracle-payload:v1`),
+    /// - the contract address (prevents cross-contract replay),
+    /// - the network/chain id (prevents cross-network replay),
+    /// - the feed/asset symbol (prevents cross-asset replay),
+    /// - the payload timestamp and nonce (prevents stale/replayed payloads),
+    /// - the payload bytes themselves.
+    pub fn oracle_payload_digest(
+        env: Env,
+        feed_id: Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: Bytes,
+    ) -> BytesN<32> {
+        Self::build_oracle_payload_digest(&env, &feed_id, timestamp, nonce, &payload)
+    }
+
+    fn build_oracle_payload_digest(
+        env: &Env,
+        feed_id: &Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: &Bytes,
+    ) -> BytesN<32> {
+        let mut preimage = Bytes::new(env);
+        preimage.append_slice(Self::ORACLE_PAYLOAD_DOMAIN);
+        preimage.append_slice(&env.current_contract_address().to_xdr(env));
+        preimage.append_slice(&env.ledger().network_id().to_xdr(env));
+        preimage.append_slice(&feed_id.clone().to_xdr(env));
+        preimage.append_slice(&timestamp.to_xdr(env));
+        preimage.append_slice(&nonce.to_xdr(env));
+        preimage.append_slice(payload);
+        env.crypto().sha256(&preimage)
+    }
+
+    /// Add a trusted signer for signed oracle payloads. Caller must have Admin role (0).
+    pub fn add_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "add_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        env.storage().persistent().set(&key, &true);
+        Self::extend_persistent(&env, &key);
+
+        let list_key = DataKey::OracleSignerList;
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !list.contains(&signer) {
+            list.push_back(signer.clone());
+            env.storage().persistent().set(&list_key, &list);
+            Self::extend_persistent(&env, &list_key);
+        }
+
+        OracleSignerAddedEvent { admin, signer }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Read the oracle bond policy, falling back to safe defaults.
+    pub fn get_oracle_bond_policy(env: Env) -> (bool, i128, u32, u32, u64) {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleBondPolicy)
+            .unwrap_or((
+                false,
+                0,
+                Self::DEFAULT_ORACLE_SLASH_BPS,
+                Self::DEFAULT_ORACLE_REWARD_BPS,
+                Self::DEFAULT_ORACLE_APPEAL_WINDOW,
+            ))
+    }
+
+    /// Opt an oracle into the bonded participation model and deposit `amount`.
+    ///
+    /// Opt-in is idempotent: calling again tops up the bond. The oracle must
+    /// already be whitelisted. Deposits are additive and never reduce locked
+    /// funds.
+    pub fn opt_in_oracle_bond(
+        env: Env,
+        oracle: Address,
+        amount: i128,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        oracle.require_auth();
+
+        if !Self::is_oracle_whitelisted(&env, &oracle) {
+            return Err(PredifiError::Unauthorized);
+        }
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let bonded_key = DataKey::OracleBond(oracle.clone());
+        let bonded: i128 = env.storage().persistent().get(&bonded_key).unwrap_or(0);
+        let new_bonded = bonded
+            .checked_add(amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&bonded_key, &new_bonded);
+        Self::extend_persistent(&env, &bonded_key);
+
+        let deposited_key = DataKey::OracleBondDeposited(oracle.clone());
+        let deposited: i128 = env.storage().persistent().get(&deposited_key).unwrap_or(0);
+        let new_deposited = deposited
+            .checked_add(amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage()
+            .persistent()
+            .set(&deposited_key, &new_deposited);
+        Self::extend_persistent(&env, &deposited_key);
+
+        let optin_key = DataKey::OracleBondOptIn(oracle.clone());
+        env.storage().persistent().set(&optin_key, &true);
+        Self::extend_persistent(&env, &optin_key);
+    /// Remove a trusted signer for signed oracle payloads. Caller must have Admin role (0).
+    pub fn remove_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "remove_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        env.storage().persistent().remove(&key);
+
+        let list_key = DataKey::OracleSignerList;
+        let list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut new_list = Vec::new(&env);
+        for item in list.iter() {
+            if item != signer {
+                new_list.push_back(item);
+            }
+        }
+        env.storage().persistent().set(&list_key, &new_list);
+        Self::extend_persistent(&env, &list_key);
+
+        OracleSignerRemovedEvent { admin, signer }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Withdraw free (unlocked) bond from an opted-in oracle.
+    ///
+    /// Locked funds (backing open fault claims) can never be withdrawn. If
+    /// the protocol requires bonds, the remaining free bond must stay at or
+    /// above `min_bond`.
+    pub fn withdraw_oracle_bond(
+        env: Env,
+        oracle: Address,
+        amount: i128,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        oracle.require_auth();
+
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let bonded_key = DataKey::OracleBond(oracle.clone());
+        let bonded: i128 = env.storage().persistent().get(&bonded_key).unwrap_or(0);
+        if bonded < amount {
+            return Err(PredifiError::InsufficientBalance);
+        }
+
+        let (require_bond, min_bond, _, _, _) = Self::get_oracle_bond_policy(env.clone());
+        let remaining = bonded
+            .checked_sub(amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        if require_bond && remaining < min_bond {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        env.storage().persistent().set(&bonded_key, &remaining);
+        Self::extend_persistent(&env, &bonded_key);
+    /// Rotate the active oracle signer set in a single governed call: the new
+    /// signer is added and the old signer is removed. Caller must have Admin role (0).
+    ///
+    /// Rotation is additive-then-subtractive so that payloads signed by either
+    /// signer remain valid only for the duration of the rotation transaction;
+    /// after it returns, only the new signer is trusted.
+    pub fn rotate_oracle_signer(
+        env: Env,
+        admin: Address,
+        old_signer: BytesN<32>,
+        new_signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "rotate_oracle_signer")?;
+
+        if old_signer == new_signer {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let new_key = DataKey::OracleSigner(new_signer.clone());
+        env.storage().persistent().set(&new_key, &true);
+        Self::extend_persistent(&env, &new_key);
+
+        let old_key = DataKey::OracleSigner(old_signer.clone());
+        env.storage().persistent().remove(&old_key);
+
+        let list_key = DataKey::OracleSignerList;
+        let list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut new_list = Vec::new(&env);
+        for item in list.iter() {
+            if item != old_signer && item != new_signer {
+                new_list.push_back(item);
+            }
+        }
+        new_list.push_back(new_signer.clone());
+        env.storage().persistent().set(&list_key, &new_list);
+        Self::extend_persistent(&env, &list_key);
+
+        OracleSignerRotatedEvent {
+            admin,
+            old_signer,
+            new_signer,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Return an oracle's bond accounting snapshot:
+    /// `(bonded, locked, deposited_total, slashed_total, opted_in)`.
+    pub fn get_oracle_bond(env: Env, oracle: Address) -> (i128, i128, i128, i128, bool) {
+        let bonded: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleBond(oracle.clone()))
+            .unwrap_or(0);
+        let locked: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleBondLocked(oracle.clone()))
+            .unwrap_or(0);
+        let deposited: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleBondDeposited(oracle.clone()))
+            .unwrap_or(0);
+        let slashed: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleBondSlashed(oracle.clone()))
+            .unwrap_or(0);
+        let opted_in: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleBondOptIn(oracle.clone()))
+            .unwrap_or(false);
+        (bonded, locked, deposited, slashed, opted_in)
+    }
+
+    /// Return whether an oracle has opted into bonded participation.
+    pub fn is_oracle_bonded(env: Env, oracle: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleBondOptIn(oracle))
+            .unwrap_or(false)
+    }
+
+    /// Submit an objective fault claim against an oracle.
+    ///
+    /// `fault_kind` is one of the objective criteria documented above
+    /// (0 = InvalidOutcome, 1 = ConflictingVote, 2 = StaleEvidence,
+    /// 3 = DuplicateResolution). `evidence` must be a non-empty digest of the
+    /// canonical evidence. The claim locks the slashable portion of the
+    /// oracle's bond until the appeal window closes.
+    ///
+    /// Returns the claim id.
+    pub fn submit_oracle_fault_claim(
+        env: Env,
+        reporter: Address,
+        oracle: Address,
+        pool_id: u64,
+        fault_kind: u32,
+        evidence: String,
+    ) -> Result<u64, PredifiError> {
+        Self::require_not_paused(&env)?;
+        reporter.require_auth();
+
+        if fault_kind > 3 {
+            return Err(PredifiError::InvalidData);
+        }
+        if evidence.len() == 0 {
+            return Err(PredifiError::InvalidData);
+        }
+        if !Self::is_oracle_bonded(env.clone(), oracle.clone()) {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        // Double-slash prevention: one claim per (oracle, pool, fault_kind).
+        let dedupe_key = DataKey::OracleFaultSeen(oracle.clone(), pool_id, fault_kind);
+        if env.storage().persistent().has(&dedupe_key) {
+            return Err(PredifiError::OracleAlreadyVoted);
+        }
+        env.storage().persistent().set(&dedupe_key, &true);
+        Self::extend_persistent(&env, &dedupe_key);
+
+        let (_, _, slash_bps, _, appeal_window) = Self::get_oracle_bond_policy(env.clone());
+
+        let bonded_key = DataKey::OracleBond(oracle.clone());
+        let bonded: i128 = env.storage().persistent().get(&bonded_key).unwrap_or(0);
+        let slash_amount = bonded
+            .checked_mul(slash_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .ok_or(PredifiError::ArithmeticError)?;
+        if slash_amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Lock the slashable amount out of the free bond.
+        let new_bonded = bonded
+            .checked_sub(slash_amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&bonded_key, &new_bonded);
+        Self::extend_persistent(&env, &bonded_key);
+
+        let locked_key = DataKey::OracleBondLocked(oracle.clone());
+        let locked: i128 = env.storage().persistent().get(&locked_key).unwrap_or(0);
+        let new_locked = locked
+            .checked_add(slash_amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&locked_key, &new_locked);
+        Self::extend_persistent(&env, &locked_key);
+
+        let claim_id: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleFaultClaimCount)
+            .unwrap_or(0)
+            + 1;
+        env.storage()
+            .persistent()
+            .set(&DataKey::OracleFaultClaimCount, &claim_id);
+        Self::extend_persistent(&env, &DataKey::OracleFaultClaimCount);
+
+        let deadline = env.ledger().timestamp().saturating_add(appeal_window);
+        let claim_key = DataKey::OracleFaultClaim(claim_id);
+        env.storage().persistent().set(
+            &claim_key,
+            &(
+                oracle.clone(),
+                reporter.clone(),
+                pool_id,
+                fault_kind,
+                slash_amount,
+                deadline,
+                0u32, // status: 0 = open, 1 = appealed, 2 = finalized, 3 = reversed
+            ),
+        );
+        Self::extend_persistent(&env, &claim_key);
+
+        Ok(claim_id)
+    }
+
+    /// Appeal an open fault claim. Only the accused oracle may appeal, and
+    /// only before the appeal deadline. The slashed amount stays locked in
+    /// escrow until governance resolves the appeal.
+    pub fn appeal_oracle_fault_claim(
+        env: Env,
+        oracle: Address,
+        claim_id: u64,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        oracle.require_auth();
+
+        let claim_key = DataKey::OracleFaultClaim(claim_id);
+        let (accused, reporter, pool_id, fault_kind, slash_amount, deadline, status): (
+            Address,
+            Address,
+            u64,
+            u32,
+            i128,
+            u64,
+            u32,
+        ) = env
+            .storage()
+            .persistent()
+            .get(&claim_key)
+            .ok_or(PredifiError::InvalidData)?;
+
+        if accused != oracle {
+            return Err(PredifiError::Unauthorized);
+        }
+        if status != 0 {
+            return Err(PredifiError::InvalidData);
+        }
+        if env.ledger().timestamp() > deadline {
+            return Err(PredifiError::InvalidData);
+        }
+
+        env.storage().persistent().set(
+            &claim_key,
+            &(
+                accused,
+                reporter,
+                pool_id,
+                fault_kind,
+                slash_amount,
+                deadline,
+                1u32,
+            ),
+        );
+        Self::extend_persistent(&env, &claim_key);
+
+        Ok(())
+    }
+
+    /// Finalize a fault claim after the appeal window (or after an appeal is
+    /// rejected). Admin only. Slashed funds are split between the reporter
+    /// reward and the protocol treasury; conservation is preserved.
+    pub fn finalize_oracle_fault_claim(
+        env: Env,
+        admin: Address,
+        claim_id: u64,
+        appeal_upheld: bool,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "finalize_oracle_fault_claim")?;
+
+        let claim_key = DataKey::OracleFaultClaim(claim_id);
+        let (accused, reporter, pool_id, fault_kind, slash_amount, deadline, status): (
+            Address,
+            Address,
+            u64,
+            u32,
+            i128,
+            u64,
+            u32,
+        ) = env
+            .storage()
+            .persistent()
+            .get(&claim_key)
+            .ok_or(PredifiError::InvalidData)?;
+
+        // Double-finalize prevention.
+        if status == 2 || status == 3 {
+            return Err(PredifiError::InvalidData);
+        }
+        if status == 0 && env.ledger().timestamp() <= deadline {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let locked_key = DataKey::OracleBondLocked(accused.clone());
+        let locked: i128 = env.storage().persistent().get(&locked_key).unwrap_or(0);
+        let new_locked = locked
+            .checked_sub(slash_amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&locked_key, &new_locked);
+        Self::extend_persistent(&env, &locked_key);
+
+        if appeal_upheld {
+            // Reverse the slash: return funds to the oracle's free bond.
+            let bonded_key = DataKey::OracleBond(accused.clone());
+            let bonded: i128 = env.storage().persistent().get(&bonded_key).unwrap_or(0);
+            let new_bonded = bonded
+                .checked_add(slash_amount)
+                .ok_or(PredifiError::ArithmeticError)?;
+            env.storage().persistent().set(&bonded_key, &new_bonded);
+            Self::extend_persistent(&env, &bonded_key);
+
+            env.storage().persistent().set(
+                &claim_key,
+                &(
+                    accused,
+                    reporter,
+                    pool_id,
+                    fault_kind,
+                    slash_amount,
+                    deadline,
+                    3u32,
+                ),
+            );
+            Self::extend_persistent(&env, &claim_key);
+            return Ok(());
+        }
+
+        // Finalize the slash: record slashed total and pay reporter reward.
+        let slashed_key = DataKey::OracleBondSlashed(accused.clone());
+        let slashed: i128 = env.storage().persistent().get(&slashed_key).unwrap_or(0);
+        let new_slashed = slashed
+            .checked_add(slash_amount)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&slashed_key, &new_slashed);
+        Self::extend_persistent(&env, &slashed_key);
+
+        let (_, _, _, reward_bps, _) = Self::get_oracle_bond_policy(env.clone());
+        let reward = slash_amount
+            .checked_mul(reward_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .ok_or(PredifiError::ArithmeticError)?;
+        let treasury = slash_amount
+            .checked_sub(reward)
+            .ok_or(PredifiError::ArithmeticError)?;
+
+        let reward_key = DataKey::OracleFaultReward(reporter.clone());
+        let prev_reward: i128 = env.storage().persistent().get(&reward_key).unwrap_or(0);
+        let new_reward = prev_reward
+            .checked_add(reward)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&reward_key, &new_reward);
+        Self::extend_persistent(&env, &reward_key);
+
+        let treasury_key = DataKey::OracleSlashTreasury;
+        let prev_treasury: i128 = env.storage().persistent().get(&treasury_key).unwrap_or(0);
+        let new_treasury = prev_treasury
+            .checked_add(treasury)
+            .ok_or(PredifiError::ArithmeticError)?;
+        env.storage().persistent().set(&treasury_key, &new_treasury);
+        Self::extend_persistent(&env, &treasury_key);
+
+        env.storage().persistent().set(
+            &claim_key,
+            &(
+                accused,
+                reporter,
+                pool_id,
+                fault_kind,
+                slash_amount,
+                deadline,
+                2u32,
+            ),
+        );
+        Self::extend_persistent(&env, &claim_key);
+
+        Ok(())
+    }
+
+    /// Read a fault claim record:
+    /// `(oracle, reporter, pool_id, fault_kind, slash_amount, deadline, status)`.
+    pub fn get_oracle_fault_claim(
+        env: Env,
+        claim_id: u64,
+    ) -> Option<(Address, Address, u64, u32, i128, u64, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleFaultClaim(claim_id))
+    }
+
+    /// Return the protocol-wide slashed total and treasury balance.
+    pub fn get_oracle_slash_totals(env: Env) -> (i128, i128) {
+        let treasury: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleSlashTreasury)
+            .unwrap_or(0);
+        let slashed: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleSlashTotal)
+            .unwrap_or(0);
+        (slashed, treasury)
+    }
+
+    /// Return the accumulated reporter reward for an address.
+    pub fn get_oracle_fault_reward(env: Env, reporter: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleFaultReward(reporter))
+            .unwrap_or(0)
+    }
+    /// Query whether a signer is currently trusted for signed oracle payloads.
+    pub fn is_oracle_signer(env: Env, signer: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::OracleSigner(signer))
+            .unwrap_or(false)
+    }
+
+    /// Return all trusted oracle signers.
+    pub fn get_oracle_signers(env: Env) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleSignerList)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Verify a signed oracle payload on-chain.
+    ///
+    /// Checks, in order:
+    /// 1. the contract is not paused;
+    /// 2. the payload timestamp is within the governed freshness bounds
+    ///    (rejects stale and future payloads);
+    /// 3. the feed/asset is supported by governance;
+    /// 4. the nonce has not been consumed (replay protection);
+    /// 5. the signature over the domain-separated digest matches a currently
+    ///    trusted signer.
+    ///
+    /// On success the nonce is recorded in persistent storage so the same
+    /// payload can never be accepted twice.
+    pub fn verify_signed_oracle_payload(
+        env: Env,
+        feed_id: Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: Bytes,
+        signature: BytesN<64>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+
+        // Timestamp bounds: reject future and stale payloads.
+        let now = env.ledger().timestamp();
+        if timestamp > now {
+            return Err(PredifiError::InvalidData);
+        }
+        let (min_freshness, max_freshness) = Self::get_oracle_freshness_bounds(env.clone());
+        let age = now.saturating_sub(timestamp);
+        if age < min_freshness || age > max_freshness {
+            return Err(PredifiError::PriceStale);
+        }
+
+        // Asset/feed must be governed.
+        if !Self::is_feed_supported(env.clone(), feed_id.clone()) {
+            return Err(PredifiError::UnsupportedFeed);
+        }
+
+        // Replay protection: nonce must be unused.
+        let nonce_key = DataKey::OraclePayloadNonce(nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        // Signature check against the rotatable signer set.
+        let digest = Self::build_oracle_payload_digest(&env, &feed_id, timestamp, nonce, &payload);
+        let signers: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleSignerList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut verified = false;
+        for signer in signers.iter() {
+            if env
+                .crypto()
+                .ed25519_verify(&signer, &digest, &signature)
+                .is_ok()
+            {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        // Record consumed nonce for replay protection.
+        env.storage().persistent().set(&nonce_key, &true);
+        Self::extend_persistent(&env, &nonce_key);
+
+        Ok(())
+    }
 }
 
 #[contractimpl]
@@ -1109,6 +1887,22 @@ impl OracleCallback for PredifiContract {
         oracle.require_auth();
 
         Self::require_oracle_role_for_resolution(&env, &oracle, pool_id)?;
+
+        // Issue #404: opt-in bond enforcement. Legacy/unbonded oracles remain
+        // compatible unless governance enables `require_bond` or the oracle
+        // has explicitly opted in.
+        let (require_bond, min_bond, _, _, _) = Self::get_oracle_bond_policy(env.clone());
+        let opted_in = Self::is_oracle_bonded(env.clone(), oracle.clone());
+        if require_bond || opted_in {
+            let bonded: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OracleBond(oracle.clone()))
+                .unwrap_or(0);
+            if bonded < min_bond {
+                return Err(PredifiError::InsufficientBalance);
+            }
+        }
 
         if let Some(market_cfg) = Self::get_market_oracle_config(env.clone(), pool_id) {
             if oracle != market_cfg.oracle {
@@ -1149,12 +1943,23 @@ impl OracleCallback for PredifiContract {
             soroban_sdk::panic_with_error!(&env, PredifiError::InvalidOutcome);
         }
 
-        // --- Multi-oracle Voting Logic ---
-
+        // Issue #404: record objective fault evidence for bonded oracles.
+        // A conflicting vote is objectively detectable and recorded so a
+        // fault claim can be submitted against the oracle.
         let vote_key = DataKey::ResVote(pool_id, oracle.clone());
         if env.storage().temporary().has(&vote_key) {
+            let prev_outcome: u32 = env.storage().temporary().get(&vote_key).unwrap_or(0);
+            if prev_outcome != outcome {
+                let fault_key = DataKey::OracleFaultSeen(oracle.clone(), pool_id, 1u32);
+                if !env.storage().persistent().has(&fault_key) {
+                    env.storage().persistent().set(&fault_key, &true);
+                    Self::extend_persistent(&env, &fault_key);
+                }
+            }
             return Err(PredifiError::OracleAlreadyVoted);
         }
+
+        // --- Multi-oracle Voting Logic ---
 
         // Record the oracle's vote in temporary storage
         env.storage().temporary().set(&vote_key, &outcome);

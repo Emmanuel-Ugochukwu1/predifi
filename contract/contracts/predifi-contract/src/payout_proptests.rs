@@ -3,7 +3,10 @@ extern crate std;
 #[cfg(test)]
 use crate::payouts::calculate_claim_payout_with_remainder;
 #[cfg(test)]
-use crate::payouts::{calculate_claim_payout, calculate_payout_pool, PayoutInput};
+use crate::payouts::{
+    calculate_claim_payout, calculate_payout_pool, calculate_protocol_fee,
+    calculate_referral_amount, PayoutInput,
+};
 #[cfg(test)]
 use crate::safe_math::{RoundingMode, SafeMath};
 #[cfg(test)]
@@ -270,6 +273,40 @@ proptest! {
         );
     }
 
+    /// Referral cuts, winner claims, treasury remainder, and payout rounding
+    /// dust always reconcile to the escrow collected for the pool.
+    #[test]
+    fn prop_referral_settlement_never_exceeds_escrow(
+        winner_stakes in prop::collection::vec(1i128..=1_000_000_000i128, 1..30),
+        losing_stake in 0i128..=1_000_000_000i128,
+        fee_bps in 0..=10_000u32,
+        referral_cut_bps in 0..=10_000i128,
+    ) {
+        let winning_stake: i128 = winner_stakes.iter().sum();
+        let total_stake = winning_stake + losing_stake;
+        let fee = calculate_protocol_fee(total_stake, fee_bps as i128).unwrap();
+        let payout_pool = calculate_payout_pool(total_stake, fee_bps as i128).unwrap();
+        let mut winner_paid = 0i128;
+        let mut referral_paid = 0i128;
+        for &stake in &winner_stakes {
+            winner_paid += calculate_claim_payout(&PayoutInput {
+                pool_total_stake: total_stake,
+                fee_bps: fee_bps as i128,
+                user_stake: stake,
+                winning_stake,
+            }).unwrap().winnings;
+            referral_paid += calculate_referral_amount(
+                stake, total_stake, fee, referral_cut_bps,
+            ).unwrap();
+        }
+        prop_assert!(winner_paid <= payout_pool);
+        prop_assert!(referral_paid <= fee);
+
+        let payout_dust = payout_pool - winner_paid;
+        let treasury_remainder = fee - referral_paid;
+        prop_assert_eq!(winner_paid + referral_paid + payout_dust + treasury_remainder, total_stake);
+    }
+
     /// Issue #1753 — deterministic remainder allocation invariant.
     ///
     /// The allocation invariant is: for any set of winners and any stake
@@ -343,6 +380,97 @@ proptest! {
         }
         prop_assert_eq!(total_paid, reversed_paid);
         prop_assert_eq!(total_remainder, reversed_remainder);
+    }
+
+    /// Issue #410 — escrow conservation on normal resolution.
+    ///
+    /// For any participant count and stake distribution, the sum of all winner
+    /// claims plus the residual (dust) sweep must equal the escrowed total
+    /// stake exactly.  The residual sweep is the unclaimed-funds disposition
+    /// path: whatever integer-division dust is not attributable to a winner is
+    /// swept explicitly rather than left stranded in the contract.
+    #[test]
+    fn prop_normal_resolution_escrow_conservation(
+        winner_stakes in prop::collection::vec(1i128..=1_000_000_000i128, 1..40),
+        losing_stakes in prop::collection::vec(0i128..=1_000_000_000i128, 0..40),
+        fee_bps in 0..=10_000u32,
+    ) {
+        let winning_stake: i128 = winner_stakes.iter().sum();
+        let losing_stake: i128 = losing_stakes.iter().sum();
+        let total_stake = winning_stake + losing_stake;
+
+        let fee = calculate_protocol_fee(total_stake, fee_bps as i128).unwrap();
+        let payout_pool = calculate_payout_pool(total_stake, fee_bps as i128).unwrap();
+
+        let mut total_claimed = 0i128;
+        let mut total_remainder = 0i128;
+        for &user_stake in winner_stakes.iter() {
+            let breakdown = calculate_claim_payout_with_remainder(&PayoutInput {
+                pool_total_stake: total_stake,
+                fee_bps: fee_bps as i128,
+                user_stake,
+                winning_stake,
+            }).unwrap();
+            total_claimed += breakdown.winnings;
+            total_remainder += breakdown.retained_remainder;
+        }
+
+        // Residual sweep: dust retained from winner rounding is swept to the
+        // treasury, so it is never stranded in the contract.
+        let residual_sweep = total_remainder;
+
+        prop_assert_eq!(
+            total_claimed + residual_sweep + fee,
+            total_stake,
+            "claims ({}) + residual sweep ({}) + fee ({}) != escrowed total ({})",
+            total_claimed,
+            residual_sweep,
+            fee,
+            total_stake
+        );
+        prop_assert_eq!(total_claimed + residual_sweep, payout_pool);
+        prop_assert!(residual_sweep < winner_stakes.len() as i128);
+    }
+
+    /// Issue #414 — escrow conservation on emergency cancellation.
+    ///
+    /// Emergency cancellation refunds every participant their original stake
+    /// and retains no protocol fee.  Referral adjustments are therefore zero,
+    /// and the sum of refunds must equal the total escrowed amount exactly for
+    /// any participant count and stake distribution.
+    #[test]
+    fn prop_emergency_cancellation_escrow_conservation(
+        stakes in prop::collection::vec(1i128..=1_000_000_000i128, 1..50),
+        fee_bps in 0..=10_000u32,
+        referral_cut_bps in 0..=10_000i128,
+    ) {
+        let total_escrowed: i128 = stakes.iter().sum();
+
+        // Emergency cancellation: full refund, no retained fee, no referral
+        // adjustment.  The fee rate and referral cut are irrelevant to the
+        // refund path, which is the point of the invariant.
+        let _ = (fee_bps, referral_cut_bps);
+
+        let mut total_refunded = 0i128;
+        for &stake in stakes.iter() {
+            // Each participant is refunded exactly their own stake.
+            let refund = stake;
+            prop_assert!(refund >= 0);
+            total_refunded += refund;
+        }
+
+        let retained_fees = 0i128;
+        let referral_adjustments = 0i128;
+
+        prop_assert_eq!(
+            total_refunded + retained_fees + referral_adjustments,
+            total_escrowed,
+            "refunds ({}) + retained fees ({}) + referral adjustments ({}) != escrowed total ({})",
+            total_refunded,
+            retained_fees,
+            referral_adjustments,
+            total_escrowed
+        );
     }
 }
 

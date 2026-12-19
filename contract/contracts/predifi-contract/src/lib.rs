@@ -1,6 +1,8 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
 
+extern crate alloc;
+
 #[cfg(test)]
 #[macro_use]
 extern crate std;
@@ -13,8 +15,12 @@ mod admin;
 #[cfg(test)]
 mod upgrade_migration_tests;
 #[cfg(test)]
+mod upgrade_approval_tests;
+#[cfg(test)]
 mod boundary_edge_case_tests;
+pub mod bootstrap;
 mod constants;
+pub mod fee_allocation;
 mod gas_opt;
 mod oracle;
 #[cfg(test)]
@@ -35,6 +41,7 @@ mod pool;
 mod prediction;
 mod price_feed;
 mod price_feed_simple;
+mod quote;
 mod referral;
 mod safe_math;
 mod schema;
@@ -67,27 +74,156 @@ mod update_pool_description_boundary_tests;
 #[cfg(test)]
 mod withdraw_treasury_boundary_tests;
 mod challenge;
-mod treasury;
 #[cfg(test)]
 mod fee_schedule_snapshot_tests;
+#[cfg(test)]
+mod liquidity_adversarial_tests;
+#[cfg(test)]
+mod gas_budget_tests;
 #[cfg(test)]
 mod oracle_feed_fixture;
 #[cfg(test)]
 mod oracle_price_units_confidence_tests;
 #[cfg(test)]
 mod resolution_challenge_tests;
+mod protocol_admin;
+mod oracle_bond;
+mod settlement_quote;
+mod token_metadata;
+#[cfg(test)]
+mod protocol_admin_tests;
+#[cfg(test)]
+mod oracle_bond_tests;
+#[cfg(test)]
+mod settlement_quote_tests;
+#[cfg(test)]
+mod token_metadata_tests;
+mod outcome_id;
+mod capability_registry;
+mod claim_expiry;
+mod emergency_cancel;
+#[cfg(test)]
+mod outcome_id_tests;
+#[cfg(test)]
+mod capability_registry_tests;
+#[cfg(test)]
+mod claim_expiry_tests;
+#[cfg(test)]
+mod emergency_cancel_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
     Address, BytesN, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
 };
 
+pub use outcome_id::{OutcomeId, OutcomeIdError};
+pub use capability_registry::{
+    CapabilityRegistry, CapabilityRegistryError, ContractCapabilities, FeatureFlag,
+    CAPABILITY_REGISTRY_VERSION,
+};
+pub use claim_expiry::{
+    ClaimDeadline, ClaimExpiryError, ClaimExpiryPolicy, DEFAULT_CLAIM_WINDOW_SECONDS,
+    MAX_OUTAGE_EXTENSION_SECONDS,
+};
+pub use emergency_cancel::{
+    EmergencyCancelError, EmergencyCancelReceipt, EmergencyCancelSummary,
+};
+
+pub use bootstrap::{validate_bootstrap_depth, BootstrapError};
 pub use constants::*;
+pub use fee_allocation::{
+    allocate_fees, claimable_for, total_allocated, FeeAllocation, FeeAllocationError,
+    ProviderInput,
+};
 pub use payouts::{
     calculate_claim_payout, calculate_odds_bps, calculate_protocol_fee, calculate_referral_amount,
     calculate_winnings, PayoutBreakdown, PayoutInput,
 };
 pub use price_feed_simple::PriceFeedAdapter;
+pub use quote::{
+    compute_quote, compute_withdraw_quote, QuoteError, MAX_QUOTE_STALENESS_SECONDS,
+    MAX_SLIPPAGE_BPS,
+};
+pub use quote::LiquidityQuote as PureQuote;
+pub use quote::QuotePoolState as PureQuotePoolState;
+};
+pub use quote::LiquidityQuote as PureQuote;
+pub use quote::QuotePoolState as PureQuotePoolState;
+pub use protocol_admin::{
+    AdminAction, AdminProposal, AdminThresholdConfig, EmergencyRecoveryState, ProtocolAdminError,
+    DEFAULT_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD, MIN_ADMIN_THRESHOLD,
+};
+pub use oracle_bond::{
+    OracleBond, OracleBondConfig, OracleBondError, OracleSlashRecord, DEFAULT_ORACLE_BOND_BPS,
+    MAX_ORACLE_BOND_BPS, MAX_ORACLE_SLASH_BPS,
+};
+pub use settlement_quote::{
+    SettlementQuote, SettlementQuoteError, SETTLEMENT_QUOTE_VERSION,
+};
+pub use token_metadata::{
+    TokenDecimals, TokenMetadataError, MAX_TOKEN_DECIMALS, TOKEN_METADATA_VERSION,
+};
+
+/// Quoted result for a liquidity deposit or withdrawal.
+///
+/// Returned by `quote_liquidity` and used by the slippage-enforcement path in
+/// `deposit_liquidity` / `withdraw_liquidity` (issue #274).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityQuote {
+    /// Input amount (assets deposited or shares burned).
+    pub amount_in: i128,
+    /// Estimated output (shares minted or assets returned).
+    pub amount_out: i128,
+    /// Estimated price impact in basis points.
+    pub price_impact_bps: u32,
+    /// Protocol fee withheld in base token units (informational).
+    pub fee: i128,
+    /// Ledger timestamp embedded in the state snapshot used to derive this quote.
+    pub timestamp: u64,
+}
+
+impl LiquidityQuote {
+    /// Convert from the pure (no-soroban) quote type.
+    pub fn from_pure(q: PureQuote) -> Self {
+        LiquidityQuote {
+            amount_in: q.amount_in,
+            amount_out: q.amount_out,
+            price_impact_bps: q.price_impact_bps,
+            fee: q.fee,
+            timestamp: q.timestamp,
+        }
+    }
+}
+
+/// Pool state snapshot required to compute a liquidity quote.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuotePoolState {
+    /// Total token assets owned by LPs (reserve backing outstanding shares).
+    pub reserve: i128,
+    /// Total outstanding LP shares.
+    pub total_shares: i128,
+    /// Total stake for price-impact context.
+    pub total_stake: i128,
+    /// Protocol fee in basis points applied to this pool.
+    pub fee_bps: u32,
+    /// Ledger timestamp at which this snapshot was last updated.
+    pub updated_at: u64,
+}
+
+impl QuotePoolState {
+    /// Convert to the pure (no-soroban) snapshot type.
+    pub fn to_pure(&self) -> PureQuotePoolState {
+        PureQuotePoolState {
+            reserve: self.reserve,
+            total_shares: self.total_shares,
+            total_stake: self.total_stake,
+            fee_bps: self.fee_bps,
+            updated_at: self.updated_at,
+        }
+    }
+}
 pub use safe_math::{RoundingMode, SafeMath};
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -250,31 +386,72 @@ pub const MIN_WITHDRAWAL_AMOUNT: i128 = 1;
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PredifiError {
     // ── Initialization (2) ──────────────────────────────────────────────────
+    /// Contract has not been initialized yet, or config not set.
     AlreadyInitializedOrConfigNotSet = 2,
     // ── Authorization (10) ──────────────────────────────────────────────────
+    /// The caller is not authorized to perform this action.
     Unauthorized = 10,
     // ── Pool state (20-27) ──────────────────────────────────────────────────
+    /// The specified pool was not found.
     PoolNotFound = 20,
+    /// The pool has not been resolved yet.
     PoolNotResolved = 22,
     /// Pool is in an invalid state for this operation, or has been cancelled.
     InvalidPoolState = 24,
+    /// The outcome value is invalid or out of bounds.
     InvalidOutcome = 25,
-    AlreadyClaimed = 60,
-    ResolutionDelayNotMet = 81,
-    /// Token is not on the allowed betting whitelist.
-    TokenNotWhitelisted = 91,
+    /// Pool has been flagged as disputed and cannot be modified.
+    PoolDisputed = 27,
+    // ── Prediction & balance (42-45) ────────────────────────────────────────
     /// Invalid amount provided (e.g., zero or negative).
     InvalidAmount = 42,
     /// Insufficient balance for the operation.
     InsufficientBalance = 44,
+    /// Stake amount is below the global protocol minimum.
+    InsufficientStake = 45,
+    // ── Claims (60) ─────────────────────────────────────────────────────────
+    /// The user has already claimed winnings for this pool.
+    AlreadyClaimed = 60,
+    // ── Time / pause (80-84) ────────────────────────────────────────────────
+    /// The provided timestamp is invalid (e.g., end_time too far in the future).
+    InvalidTimestamp = 80,
+    /// The resolution delay has not yet elapsed.
+    ResolutionDelayNotMet = 81,
+    /// Staking is still open for this pool.
+    StakingStillOpen = 82,
+    /// The contract is currently paused; all state-mutating operations are blocked.
+    ContractPaused = 83,
+    /// A time-window constraint (e.g. resolution window, claim window) is not met
+    /// for the requested operation.
+    TimeConstraintError = 84,
+    // ── Data / validation (90-97) ───────────────────────────────────────────
+    /// Generic invalid input data (e.g., a zero value where a positive value is required).
+    InvalidData = 90,
+    /// Token is not on the allowed betting whitelist.
+    TokenNotWhitelisted = 91,
+    /// The pagination offset + limit combination overflows u32 or is otherwise invalid.
+    InvalidPagination = 92,
+    /// The fee basis points exceed the maximum allowed value (10000).
+    InvalidFeeBps = 93,
+    /// The provided address or token is invalid.
+    InvalidAddressOrToken = 94,
+    /// A protocol fee change is already pending and cannot be overridden.
+    FeeChangePending = 95,
+    /// No protocol fee change is pending to apply or cancel.
+    NoFeeChangePending = 96,
+    /// The timelock for a pending operation has not yet expired.
+    TimelockNotExpired = 97,
+    /// The proposed fee exceeds the maximum allowed fee cap.
+    FeeExceedsCap = 98,
+    /// The proposed fee change delay is below the minimum required delay.
+    FeeDelayTooShort = 99,
+    // ── Oracle / price (100-116) ────────────────────────────────────────────
     /// Oracle not initialized.
     OracleNotInitialized = 100,
     /// Price feed not found.
     PriceFeedNotFound = 101,
-    /// Price data expired or invalid.
+    /// Price data is invalid, stale, missing, or confidence too wide.
     PriceDataInvalid = 102,
-    /// Price data is older than the configured `max_price_age`.
-    PriceStale = 113,
     /// Price condition not set for pool.
     PriceConditionNotSet = 103,
     /// Total pool stake cap reached or would be exceeded.
@@ -287,10 +464,14 @@ pub enum PredifiError {
     StakeBelowMinimum = 107,
     /// Stake amount exceeds the pool maximum.
     StakeAboveMaximum = 108,
-    /// Stake amount is below the global protocol minimum.
-    InsufficientStake = 45,
+    /// Metadata URL exceeds maximum length (512 bytes).
+    MetadataUrlInvalid = 109,
+    /// An arithmetic overflow, underflow, or division by zero occurred.
+    ArithmeticError = 110,
     /// User has exceeded the maximum number of predictions allowed per pool.
     MaxPredictionsExceeded = 111,
+    /// Price data is older than the configured `max_price_age`.
+    PriceStale = 113,
     /// A pool requested more outcomes than `MAX_OUTCOMES_PER_POOL`.
     MaxOutcomesExceeded = 114,
     /// A pool reached `MAX_PREDICTIONS_PER_POOL` distinct predictors.
@@ -298,147 +479,124 @@ pub enum PredifiError {
     /// Adding this stake would exceed `MAX_AGGREGATE_STAKE_PER_POOL`
     /// (or the aggregate addition would overflow `i128`).
     MaxAggregateStakeExceeded = 116,
-    /// The fee basis points exceed the maximum allowed value (10000).
-    InvalidFeeBps = 93,
-    /// Metadata URL exceeds maximum length (512 bytes).
-    MetadataUrlInvalid = 109,
-    /// An arithmetic overflow, underflow, or division by zero occurred.
-    ArithmeticError = 110,
-    /// required_resolutions exceeds the number of active operators; pool can never be resolved.
-    RequiredResolutionsExceedOperators = 200,
-    /// Rate limit exceeded, cooldown active, or suspicious activity detected.
-    RateLimitOrSuspiciousActivity = 190,
-    /// The pagination offset + limit combination overflows u32 or is otherwise invalid.
-    InvalidPagination = 92,
-    /// Generic invalid input data (e.g., a zero value where a positive value is required).
-    InvalidData = 90,
-    /// The provided timestamp is invalid (e.g., end_time too far in the future).
-    InvalidTimestamp = 80,
-    /// The proposed fee exceeds the maximum allowed fee cap.
-    FeeExceedsCap = 98,
-    /// The proposed fee change delay is below the minimum required delay.
-    FeeDelayTooShort = 99,
-    /// Pool has been flagged as disputed and cannot be modified.
-    PoolDisputed = 27,
-    // ── Prediction & balance (42-45) ────────────────────────────────────────
-    InvalidAmount = 42,
-    InsufficientBalance = 44,
-    InsufficientStake = 45,
-    // ── Claims (60) ─────────────────────────────────────────────────────────
-    AlreadyClaimed = 60,
-    // ── Time / pause (80-84) ────────────────────────────────────────────────
-    InvalidTimestamp = 80,
-    ResolutionDelayNotMet = 81,
-    StakingStillOpen = 82,
-    /// A time-window
-    PoolDisputed = 27,
-    // ── Prediction & balance (42-45) ────────────────────────────────────────
-    InvalidAmount = 42,
-    InsufficientBalance = 44,
-    InsufficientStake = 45,
-    // ── Claims (60) ─────────────────────────────────────────────────────────
-    AlreadyClaimed = 60,
-    // ── Time / pause (80-84) ────────────────────────────────────────────────
-    InvalidTimestamp = 80,
-    ResolutionDelayNotMet = 81,
-    StakingStillOpen = 82,
-    /// A time-window constraint (e.g. resolution window, claim window) is
-    /// not met for the requested operation.
-    TimeConstraintError = 84,
-    /// One of the `outcome_descriptions` exceeds `MAX_OUTCOME_DESCRIPTION_LEN`
-    /// (issue #1122).
+    // ── Outcome descriptions (130-131) ──────────────────────────────────────
+    /// One of the `outcome_descriptions` exceeds `MAX_OUTCOME_DESCRIPTION_LEN`.
     OutcomeDescriptionTooLong = 130,
     /// One of the `outcome_descriptions` is empty / shorter than
-    /// `MIN_OUTCOME_DESCRIPTION_LEN` (issue #1122).
+    /// `MIN_OUTCOME_DESCRIPTION_LEN`.
     OutcomeDescriptionEmpty = 131,
+    // ── Deadline & liquidity (132-133) ──────────────────────────────────────
     /// A timestamp that must be in the future is in the past or equal to
-    /// `env.ledger().timestamp()` (issue #1130).
+    /// `env.ledger().timestamp()`.
     DeadlineInPast = 132,
     /// `initial_liquidity` is less than the required safety margin
-    /// relative to `max_total_stake` (issue #1131).
+    /// relative to `max_total_stake`.
     InitialLiquidityBelowSafetyMargin = 133,
-    /// The caller has already approved this emergency-cancel proposal
-    /// (issue #1119).
-    EmergencyCancelAlreadyApproved = 135,
-    /// The contract is currently paused; all state-mutating operations are blocked.
-    ///
-    /// Callers should check `is_contract_paused()` before submitting a transaction,
-    /// or listen for `PauseEvent` / `UnpauseEvent` on-chain to stay in sync.
-    ///
-    /// NOTE: With scoped pause controls, this error is only returned for
-    /// operations whose pause scope is active. See [`PauseScope`] and
-    /// [`PredifiContract::is_operation_paused`] for the operation matrix.
-    ContractPaused = 83,
-    TimeConstraintError = 84,
-    // ── Data / validation (90-97) ───────────────────────────────────────────
-    /// Generic invalid input data. Also covers: invalid target price,
-    /// metadata URL too long, outcome description issues, liquidity margin,
-    /// token not whitelisted, and unknown recovery steps.
-    InvalidData = 90,
-    InvalidPagination = 92,
-    InvalidFeeBps = 93,
-    InvalidAddressOrToken = 94,
-    FeeChangePending = 95,
-    NoFeeChangePending = 96,
-    TimelockNotExpired = 97,
-    // ── Oracle / price (100-106) ─────────────────────────────────────────────
-    OracleNotInitialized = 100,
-    /// Price data is invalid, stale, missing, or confidence too wide.
-    /// Also covers: price condition not set, unsupported exponent.
-    PriceDataInvalid = 102,
-    MaxTotalStakeExceeded = 104,
-    ResolutionConflict = 105,
-    OracleAlreadyVoted = 106,
-    // ── Stake limits (107-108, 111, 116) ────────────────────────────────────
-    StakeBelowMinimum = 107,
-    StakeAboveMaximum = 108,
-    MaxPredictionsExceeded = 111,
-    MaxAggregateStakeExceeded = 116,
-    // ── Arithmetic (110) ────────────────────────────────────────────────────
-    ArithmeticError = 110,
     // ── Emergency cancel (134-135) ──────────────────────────────────────────
+    /// An emergency-cancel proposal is pending for this pool.
     EmergencyCancelPending = 134,
+    /// The caller has already approved this emergency-cancel proposal.
     EmergencyCancelAlreadyApproved = 135,
+    // ── Refunds (140-141) ────────────────────────────────────────────────────
+    /// The pool is not in a state that permits a refund claim.
+    RefundNotAvailable = 140,
+    /// A refund has already been claimed for this (user, pool) pair.
+    RefundAlreadyClaimed = 141,
+    // ── Schema (181-182) ────────────────────────────────────────────────────
+    /// The stored schema version is not supported by this contract binary.
+    UnsupportedSchemaVersion = 181,
+    /// `migrate_state` was called but the schema version already matches
+    /// `CURRENT_SCHEMA_VERSION`.
+    SchemaMigrationAlreadyRun = 182,
     // ── Rate limiting (190) ─────────────────────────────────────────────────
+    /// Rate limit exceeded, cooldown active, or suspicious activity detected.
     RateLimitOrSuspiciousActivity = 190,
-    // ── Pool configuration (200) ────────────────────────────────────────────
+    // ── Pool configuration (200-206) ────────────────────────────────────────
+    /// `required_resolutions` exceeds the number of active operators.
     RequiredResolutionsExceedOperators = 200,
-    // ── Recovery checklist (210-212) ────────────────────────────────────────
-    /// No recovery checklist has been configured; call `configure_recovery_checklist` before unpausing.
+    /// Feed identifier is not in the governed supported feeds list.
+    UnsupportedFeed = 202,
+    /// Freshness policy value is outside valid configuration bounds.
+    InvalidFreshness = 203,
+    /// Oracle configuration is immutable after market creation.
+    ConfigurationImmutable = 204,
+    /// The provider price exponent is outside the supported range, or the value
+    /// cannot be represented in `PRICE_DECIMALS` fixed-point.
+    UnsupportedPriceExponent = 205,
+    /// The oracle confidence interval is too wide to resolve on.
+    PriceConfidenceTooWide = 206,
+    // ── Recovery checklist (210-212) ───────────────────────────────────────
+    /// No recovery checklist has been configured; call
+    /// `configure_recovery_checklist` before unpause.
     RecoveryChecklistNotConfigured = 210,
     /// Not all required recovery attestations have been provided yet.
     RecoveryChecklistIncomplete = 211,
     /// This recovery step has already been attested in the current pause cycle.
     RecoveryStepAlreadyAttested = 212,
-    /// The stored schema version is not supported by this contract binary.
-    /// Emitted when `migrate_state` is called on a contract whose on-chain
-    /// schema version is ahead of (or otherwise incompatible with) the deployed
-    /// binary.  The deployer must upgrade to a compatible binary first.
-    UnsupportedSchemaVersion = 181,
-    /// `migrate_state` was called but the on-chain schema version already
-    /// matches `CURRENT_SCHEMA_VERSION`.  This is a no-op guard to prevent
-    /// accidental repeated migrations from corrupting state.
-    SchemaMigrationAlreadyRun = 182,
-    /// The pool is not in a state that permits a refund claim (e.g. it has
-    /// not been canceled/no-contested, or the refund window has closed).
-    RefundNotAvailable = 140,
-    /// A refund has already been claimed for this (user, pool) pair.
-    RefundAlreadyClaimed = 141,
-    /// Feed identifier is not in the governed supported feeds list.
-    UnsupportedFeed = 202,
-    /// Freshness policy value is outside valid configuration bounds.
-    InvalidFreshness = 203,
-    /// Oracle configuration is immutable after market creation and cannot be modified.
-    ConfigurationImmutable = 204,
-    /// The provider price exponent is outside
-    /// `[MIN_PRICE_EXPONENT, MAX_PRICE_EXPONENT]`, or the value cannot be
-    /// represented in `PRICE_DECIMALS` fixed-point without becoming zero.
-    UnsupportedPriceExponent = 205,
-    /// The oracle confidence interval is too wide to resolve on: either
-    /// `confidence / price` exceeds the `min_confidence_ratio` policy, or the
-    /// interval crosses the price-condition boundary. Resolution is deferred
-    /// until a tighter price is published.
-    PriceConfidenceTooWide = 206,
+    // ── Recurring market series (220-221) ───────────────────────────────────
+    /// The referenced market series does not exist (issue #241).
+    SeriesNotFound = 220,
+    /// A child market window overlaps an existing sibling window and the series
+    /// template does not permit overlapping windows (issue #241).
+    SeriesWindowOverlap = 221,
+    // ── Bootstrap depth limits (230-231, issue #275) ────────────────────────
+    /// The `initial_liquidity` supplied at pool creation is non-zero but below
+    /// `MIN_POOL_BOOTSTRAP_DEPTH`.  Pools with sub-minimum bootstrap depth
+    /// cannot initialise the share model without arithmetic errors.
+    BootstrapDepthTooLow = 230,
+    /// The `initial_liquidity` supplied at pool creation exceeds
+    /// `MAX_POOL_BOOTSTRAP_DEPTH`.  This prevents overflow in the share-mint
+    /// arithmetic and ensures the bootstrap path stays within the aggregate
+    /// stake ceiling.
+    BootstrapDepthTooHigh = 231,
+    // ── Oracle price conditions (240) ────────────────────────────────────────
+    /// The oracle target price specified in a price condition is invalid
+    /// (e.g. zero, negative, or out of representable range).
+    InvalidTargetPrice = 240,
+    // ── Reviewed contract upgrades (250-254, issue #417) ─────────────────────
+    /// `upgrade_contract` was called with no pending proposal for the hash.
+    UpgradeNotProposed = 250,
+    /// The review delay (`UPGRADE_TIMELOCK_SECONDS`) has not yet elapsed.
+    UpgradeTimelockActive = 251,
+    /// The proposal outlived `UPGRADE_PROPOSAL_TTL_SECONDS` and must be re-proposed.
+    UpgradeProposalExpired = 252,
+    /// The supplied Wasm hash differs from the proposed (reviewed) hash.
+    UpgradeHashMismatch = 253,
+    /// The rationale is empty or longer than `MAX_UPGRADE_RATIONALE_LEN`.
+    InvalidUpgradeRationale = 254,
+}
+
+/// Convert errors raised by the shared `safe_math` / `payouts` helpers into the
+/// contract's own error type so callers can use `?` without manual mapping.
+///
+/// The shared crates intentionally use a single protocol-wide error enum,
+/// while the contract exposes a stable, externally-documented code set.  This
+/// impl is the single bridge between the two and preserves the numeric code
+/// wherever the two enums agree.
+impl From<predifi_errors::PrediFiError> for PredifiError {
+    fn from(err: predifi_errors::PrediFiError) -> Self {
+        use predifi_errors::PrediFiError as E;
+        match err {
+            E::Unauthorized => PredifiError::Unauthorized,
+            E::PoolNotFound => PredifiError::PoolNotFound,
+            E::PoolNotResolved => PredifiError::PoolNotResolved,
+            E::InvalidPoolState => PredifiError::InvalidPoolState,
+            E::InvalidOutcome => PredifiError::InvalidOutcome,
+            E::InvalidData => PredifiError::InvalidData,
+            E::InvalidAddressOrToken => PredifiError::InvalidAddressOrToken,
+            E::InvalidPagination => PredifiError::InvalidPagination,
+            E::InvalidFeeBps => PredifiError::InvalidFeeBps,
+            E::ArithmeticError | E::FeeExceedsAmount | E::InvalidAmount => {
+                PredifiError::ArithmeticError
+            }
+            E::ConsistencyError => PredifiError::InvalidData,
+            E::OracleError => PredifiError::PriceDataInvalid,
+            E::RateLimitOrSuspiciousActivity => PredifiError::RateLimitOrSuspiciousActivity,
+            E::UnsupportedSchemaVersion => PredifiError::UnsupportedSchemaVersion,
+            E::SchemaMigrationAlreadyRun => PredifiError::SchemaMigrationAlreadyRun,
+            _ => PredifiError::InvalidData,
+        }
+    }
 }
 
 /// Explicit matrix of operations that can be individually paused.
@@ -704,6 +862,16 @@ pub struct PoolStats {
     pub current_odds: Vec<u64>,
 }
 
+/// Read-only quote for adding `amount` to an outcome in its current pool state.
+/// Shares use 18 decimal fixed-point units; fee and payout values use token base units.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketQuote {
+    pub expected_shares: i128,
+    pub protocol_fee: i128,
+    pub expected_payout: i128,
+}
+
 /// Global protocol configuration.
 ///
 /// Contains system-wide settings that control protocol behavior.
@@ -780,6 +948,8 @@ pub struct FeeConfig {
     pub pending_fee_bps: Option<u32>,
     pub pending_fee_effective_at: Option<u64>,
     pub fee_change_timelock_seconds: u64,
+    /// Maximum fee that may ever be set via `set_fee_bps` (0 = no cap).
+    pub fee_cap_bps: u32,
 }
 
 /// Snapshot of a pending protocol fee change awaiting timelock expiry.
@@ -849,6 +1019,8 @@ pub struct ContractInfo {
     pub max_predictions_per_user: u32,
     /// Minimum cooldown in seconds between consecutive predictions from the same address.
     pub prediction_cooldown_seconds: u64,
+    /// Maximum fee cap in basis points (0 = no cap).
+    pub fee_cap_bps: u32,
 }
 
 /// Represents a fee tier within the protocol's dynamic fee system.
@@ -1008,7 +1180,7 @@ pub struct ResolutionEvidence {
 /// - New variants added after the initial deployment use full PascalCase names
 ///   (e.g. `OracleConfig`, `PriceFeed`, `PriceCondition`).
 /// - All variants are documented with their storage type mapping.
-#[contracttype]
+#[contracttype(export = false)]
 #[derive(Clone)]
 pub enum DataKey {
     // ── Pool data ────────────────────────────────────────────────────────────
@@ -1211,6 +1383,84 @@ pub enum DataKey {
     /// Written once at price-feed resolution and never updated. Contains the
     /// feed observation and comparison rule that produced the outcome.
     ResolutionEvidence(u64),
+
+    // ── Liquidity share accounting (issues #268 / #275 / #276) ─────────────
+    /// Aggregate LP ledger for a pool: `LpLedger(pool_id)` -> `LpLedger`.
+    ///
+    /// Written on the first liquidity deposit and updated on every subsequent
+    /// deposit, withdrawal, fee accrual, or loss allocation.
+    LpLedger(u64),
+    /// Per-provider LP share balance: `LpShares(pool_id, provider)` -> `i128`.
+    ///
+    /// Removed when the balance reaches zero to avoid phantom storage entries.
+    LpShares(u64, Address),
+    /// Aggregate liquidity accounting (guarded accounting path, issue #271 / #272):
+    /// `LiquidityAccounting(pool_id)` -> `LiquidityAccounting`.
+    LiquidityAccounting(u64),
+    /// Per-provider share balance under the guarded accounting path:
+    /// `LiquidityShares(pool_id, provider)` -> `i128`.
+    LiquidityShares(u64, Address),
+    /// Per-pool reserve snapshot for the quote engine:
+    /// `PoolReserve(pool_id)` -> `i128`.
+    PoolReserve(u64),
+    /// Per-pool total-shares snapshot for the quote engine:
+    /// `PoolTotalShares(pool_id)` -> `i128`.
+    PoolTotalShares(u64),
+    /// Timestamp of the last pool accounting update:
+    /// `PoolStateUpdatedAt(pool_id)` -> `u64`.
+    PoolStateUpdatedAt(u64),
+    /// Global total liquidity shares outstanding (schema v2):
+    /// `TotalLiquidityShares` -> `i128`.
+    TotalLiquidityShares,
+    /// Per-provider accumulated fee attribution (issue #276):
+    /// `ProviderFeeAccrued(pool_id, provider)` -> `i128`.
+    ///
+    /// Tracks how much of the pool's accrued LP fees are attributable to this
+    /// provider based on their time-weighted share balance.  Updated whenever
+    /// fees are accrued or the provider's share balance changes.
+    ProviderFeeAccrued(u64, Address),
+    /// Deterministically allocated, currently claimable LP fees (issue #276):
+    /// `ProviderFeeClaimable(pool_id, provider)` -> `i128`.
+    ProviderFeeClaimable(u64, Address),
+    /// Canonical list of providers that have ever held shares in a pool:
+    /// `LpProviders(pool_id)` -> `Vec<Address>`.
+    ///
+    /// Appended on a provider's first deposit so fee allocation can enumerate
+    /// participants without relying on host iteration order.
+    LpProviders(u64),
+    /// Total fees allocated in the most recent deterministic allocation round:
+    /// `AllocatedLpFees(pool_id)` -> `i128`.
+    AllocatedLpFees(u64),
+    /// Global LP fee basis points (issue #276):
+    /// `LiquidityFeeBps` -> `u32`.
+    ///
+    /// When non-zero, this fraction of the protocol fee collected at resolution
+    /// is redistributed to liquidity providers in proportion to their shares.
+    /// Absent means 0 (no LP fee share; all fees go to the treasury).
+    LiquidityFeeBps,
+    /// Pending fee-change value and activation ledger:
+    /// `PendingFeeChange` -> `(u32, u32)`.
+    PendingFeeChange,
+    /// Maximum protocol fee cap (basis points) set by admin:
+    /// `FeeCapBps` -> `u32`.
+    ///
+    /// When non-zero, no protocol fee can exceed this value.
+    FeeCapBps,
+    /// Snapshot of the previous fee (before a pending change) for rollback:
+    /// `FeeSnapshot` -> `u32`.
+    FeeSnapshot,
+    /// Pending reviewed upgrade: `PendingUpgrade` -> `UpgradeProposal` (#417).
+    PendingUpgrade,
+}
+
+/// A proposed contract upgrade awaiting its review delay (#417).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    pub wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub proposed_by: Address,
+    pub proposed_at: u64,
 }
 
 /// Represents a user's individual stake in a prediction market.
@@ -1484,6 +1734,253 @@ pub struct InitialLiquidityProvidedEvent {
     pub amount: i128,
 }
 
+/// Emitted when a liquidity provider deposits assets into a pool and receives
+/// liquidity shares in return.
+///
+/// `event_version` is bumped whenever the payload layout changes so that
+/// off-chain indexers can decode historical events unambiguously.
+#[contractevent(topics = ["liquidity_deposited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityDepositedEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
+    /// The pool that received liquidity.
+    pub pool_id: u64,
+    /// The liquidity provider.
+    pub provider: Address,
+    /// Asset amount transferred into the pool escrow.
+    pub amount: i128,
+    /// Shares minted to the provider.
+    pub shares_minted: i128,
+    /// Total outstanding shares after the deposit.
+    pub total_shares: i128,
+    /// Total liabilities (what LPs are owed) after the deposit.
+    pub total_liabilities: i128,
+    /// Total escrowed tokens after the deposit.
+    pub total_escrow: i128,
+}
+
+/// Emitted when a liquidity provider burns shares and withdraws assets.
+#[contractevent(topics = ["liquidity_withdrawn"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityWithdrawnEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
+    /// The pool that released liquidity.
+    pub pool_id: u64,
+    /// The liquidity provider.
+    pub provider: Address,
+    /// Shares burned.
+    pub shares_burned: i128,
+    /// Asset amount transferred out of the pool escrow.
+    pub amount: i128,
+    /// Total outstanding shares after the withdrawal.
+    pub total_shares: i128,
+    /// Total liabilities (what LPs are owed) after the withdrawal.
+    pub total_liabilities: i128,
+    /// Total escrowed tokens after the withdrawal.
+    pub total_escrow: i128,
+}
+
+// ── Liquidity share accounting types (issues #268 / #275 / #276) ─────────────
+
+/// Version tag embedded in `LiquidityDepositedEvent` and `LiquidityWithdrawnEvent`
+/// payloads.  Bumped whenever the event layout changes.
+pub const LIQUIDITY_EVENT_VERSION: u32 = 1;
+
+/// Default liquidity fee share in basis points (0 = disabled).
+///
+/// When non-zero, this fraction of the protocol fee collected at pool resolution
+/// is redistributed to liquidity providers in proportion to their time-weighted
+/// share balances.  Set via the `LiquidityFeeBps` DataKey by admin.
+pub const DEFAULT_LIQUIDITY_FEE_BPS: u32 = 0;
+
+/// LP accounting ledger for a single pool (issue #268).
+///
+/// Tracks the aggregate state of all LP positions for a pool:
+/// total outstanding shares, total LP-contributed assets, cumulative accrued
+/// fees, and cumulative allocated losses.  The conservation invariant is:
+///
+/// ```text
+/// total_assets == lp_principal + accrued_fees - allocated_losses
+/// ```
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpLedger {
+    /// Total outstanding LP shares across all providers.
+    pub total_shares: i128,
+    /// Total LP-contributed assets (principal).
+    pub total_assets: i128,
+    /// Cumulative assets contributed as principal (gross deposits minus
+    /// gross proportional principal withdrawals).
+    pub lp_principal: i128,
+    /// Cumulative protocol fees accrued to the LP pool.
+    pub accrued_fees: i128,
+    /// Cumulative losses allocated to LPs (from under-funded resolutions).
+    pub allocated_losses: i128,
+}
+
+impl LpLedger {
+    /// Return a zeroed ledger for pools that have no LP activity yet.
+    pub fn empty(_env: &soroban_sdk::Env) -> Self {
+        LpLedger {
+            total_shares: 0,
+            total_assets: 0,
+            lp_principal: 0,
+            accrued_fees: 0,
+            allocated_losses: 0,
+        }
+    }
+}
+
+/// Aggregate liquidity accounting for the guarded deposit/withdraw path
+/// (issues #271 / #272).
+///
+/// Tracks escrow (token balance held for LP redemptions), liabilities (what
+/// the pool owes providers), and outstanding shares.  Invariant:
+///
+/// ```text
+/// total_liabilities <= total_escrow
+/// ```
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityAccounting {
+    /// Total outstanding LP shares.
+    pub total_shares: i128,
+    /// Assets owed to LP providers (sum of pro-rata claims at current price).
+    pub total_liabilities: i128,
+    /// Actual token balance escrowed for LP redemptions.
+    pub total_escrow: i128,
+}
+
+/// Per-provider fee attribution record (issue #276).
+///
+/// Tracks how much of the pool's accrued LP fees are attributable to this
+/// provider.  Updated whenever fees are accrued into the LP ledger.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderFeeRecord {
+    /// Total fees attributed to this provider so far.
+    pub total_attributed: i128,
+    /// Provider's share balance at the time of the last attribution update.
+    pub last_share_balance: i128,
+    /// Total LP shares outstanding at the time of the last attribution update.
+    pub last_total_shares: i128,
+}
+
+/// Emitted when protocol fees are accrued to the LP ledger at pool resolution.
+#[contractevent(topics = ["lp_fees_accrued"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpFeesAccruedEvent {
+    /// The pool whose LP ledger received the fee.
+    pub pool_id: u64,
+    /// Fee amount added to the ledger.
+    pub fee_amount: i128,
+    /// Total cumulative accrued fees after this operation.
+    pub accrued_fees: i128,
+    /// Total LP assets after this operation.
+    pub total_assets: i128,
+}
+
+/// Emitted when a loss is allocated to the LP pool at resolution.
+#[contractevent(topics = ["lp_loss_allocated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpLossAllocatedEvent {
+    /// The pool that absorbed the loss.
+    pub pool_id: u64,
+    /// Effective loss amount (may be less than requested if capped by assets).
+    pub loss_amount: i128,
+    /// Total cumulative allocated losses after this operation.
+    pub allocated_losses: i128,
+    /// Total LP assets after absorbing the loss.
+    pub total_assets: i128,
+}
+
+/// Emitted when fees are deterministically attributed to a liquidity provider
+/// (issue #276).
+#[contractevent(topics = ["lp_fee_attributed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpFeeAttributedEvent {
+    /// Pool for which fees are being attributed.
+    pub pool_id: u64,
+    /// The liquidity provider receiving the attribution.
+    pub provider: Address,
+    /// Fee amount attributed to this provider in this operation.
+    pub attributed_amount: i128,
+    /// Provider's total attributed fees after this update.
+    pub total_attributed: i128,
+    /// Provider's share balance used to compute the attribution.
+    pub provider_shares: i128,
+    /// Total outstanding shares at time of attribution.
+    pub total_shares: i128,
+}
+
+/// Emitted when a provider's liquidity shares are minted.
+#[contractevent(topics = ["liquidity_shares_minted"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquiditySharesMintedEvent {
+    pub pool_id: u64,
+    pub provider: Address,
+    pub shares_minted: i128,
+    pub provider_total_shares: i128,
+    pub total_shares_after: i128,
+    pub reserve_after: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a provider's liquidity shares are burned.
+#[contractevent(topics = ["liquidity_shares_burned"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquiditySharesBurnedEvent {
+    pub pool_id: u64,
+    pub provider: Address,
+    pub shares_burned: i128,
+    pub provider_remaining_shares: i128,
+    pub total_shares_after: i128,
+    pub reserve_after: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when pool liquidity reserves are updated.
+#[contractevent(topics = ["liquidity_reserves_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityReservesUpdatedEvent {
+    pub pool_id: u64,
+    pub reserve_before: i128,
+    pub reserve_after: i128,
+    pub total_shares: i128,
+    pub operation: Symbol,
+    pub timestamp: u64,
+}
+
+/// Emitted when a quote is served for a pool, so that clients can reconcile
+/// their pre-signing estimate with the executed trade.
+#[contractevent(topics = ["quote_served"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuoteServedEvent {
+    /// The pool the quote was computed for.
+    pub pool_id: u64,
+    /// Input amount in base token units.
+    pub amount_in: i128,
+    /// Estimated output in base token units.
+    pub amount_out: i128,
+    /// Price impact in basis points.
+    pub price_impact_bps: u32,
+    /// Fee charged, in base token units.
+    pub fee: i128,
+    /// Ledger timestamp at which the quote was produced.
+    pub timestamp: u64,
+}
+
 #[contractevent(topics = ["pool_resolved"])]
 #[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1511,6 +2008,46 @@ pub struct PoolCanceledEvent {
     pub caller: Address,
     pub reason: String,
     pub operator: Address,
+}
+
+/// Emitted when an emergency cancellation is executed for a pool.
+///
+/// Carries the full compensation summary so indexers can reconcile refunds,
+/// retained fees, and referral reversals without replaying state.
+#[contractevent(topics = ["emergency_canceled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCanceledEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub reason: String,
+    pub total_refunded: i128,
+    pub total_fees_retained: i128,
+    pub total_referrals_reversed: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a pool's claim deadline is extended due to an outage.
+#[contractevent(topics = ["claim_deadline_extended"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineExtendedEvent {
+    pub pool_id: u64,
+    pub previous_deadline: u64,
+    pub new_deadline: u64,
+    pub extension_seconds: u64,
+    pub timestamp: u64,
+}
+
+/// Emitted when residual unclaimed funds are swept after the claim deadline.
+#[contractevent(topics = ["unclaimed_funds_swept"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnclaimedFundsSweptEvent {
+    pub pool_id: u64,
+    pub amount: i128,
+    pub recipient: Address,
+    pub timestamp: u64,
 }
 
 #[contractevent(topics = ["pool_disputed"])]
@@ -1791,6 +2328,27 @@ pub struct UpgradeEvent {
     pub new_wasm_hash: BytesN<32>,
 }
 
+/// Emitted when an upgrade is proposed for review (#417).
+#[contractevent(topics = ["upgrade_proposed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub executable_after: u64,
+    pub expires_at: u64,
+}
+
+/// Emitted when a pending upgrade is cancelled (#417).
+#[contractevent(topics = ["upgrade_cancelled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
 #[contractevent(topics = ["contract_upgraded"])]
 #[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2025,6 +2583,123 @@ pub struct ResolutionEvidenceEvent {
     pub evidence_hash: BytesN<32>,
 }
 
+// ── Creator bonds (issue #413) ────────────────────────────────────────────────
+//
+// Refundable creator bonds make market creation skin-in-the-game: a creator
+// escrows a bond at `create_pool` time, which is refunded when the market
+// reaches an objectively verifiable good outcome (resolved or canceled by an
+// operator), and forfeited to the treasury when the market is abandoned (no
+// resolution after `end_time + abandonment_grace_seconds`) or resolved
+// invalidly.  Forfeiture is appealable within a bounded review window; a
+// successful appeal refunds the bond to the creator.
+//
+// Design notes (see docs/CREATOR_BONDS.md and docs/ACCESSIBILITY.md):
+// * Abuse resistance: the bond is a real, non-refundable-on-abandonment
+//   economic cost, so spamming markets with no intent to resolve them is
+//   strictly loss-making.  Forfeiture is permissionless (anyone may trigger
+//   it after the grace period) so abandonment cannot be hidden by the creator.
+// * Appeals: a creator may appeal a forfeiture once, within
+//   `BOND_APPEAL_WINDOW_SECONDS` of the forfeiture.  The appeal is reviewed
+//   by an admin/moderator; approval refunds the bond, rejection finalizes
+//   the forfeiture.  Appeals are bounded so funds are never locked forever.
+// * Accessibility: bond amounts are configurable (including zero to disable
+//   bonding for a deployment), and all state transitions are observable via
+//   events so wallets/front-ends can surface bond status without extra RPCs.
+
+/// Default creator bond amount in token base units (0 = bonding disabled).
+pub const DEFAULT_CREATOR_BOND_AMOUNT: i128 = 0;
+
+/// Default grace period after `pool.end_time` before a pool is considered
+/// abandoned and its bond may be forfeited (7 days).
+pub const DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS: u64 = 604_800;
+
+/// Maximum appeal review window for a forfeited bond (14 days).
+pub const MAX_BOND_APPEAL_WINDOW_SECONDS: u64 = 1_209_600;
+
+/// Default appeal review window for a forfeited bond (3 days).
+pub const DEFAULT_BOND_APPEAL_WINDOW_SECONDS: u64 = 259_200;
+
+/// Lifecycle status of a creator bond.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BondStatus {
+    /// Bond escrowed at pool creation; awaiting lifecycle outcome.
+    Active = 0,
+    /// Bond returned to the creator (resolved/canceled market or upheld appeal).
+    Refunded = 1,
+    /// Bond forfeited to the treasury (abandoned or invalid market).
+    Forfeited = 2,
+    /// Forfeiture is under appeal; funds held pending review.
+    Appealed = 3,
+}
+
+/// Per-pool creator bond record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBond {
+    /// Pool the bond is attached to.
+    pub pool_id: u64,
+    /// Creator who escrowed the bond.
+    pub creator: Address,
+    /// Bond amount in token base units.
+    pub amount: i128,
+    /// Current lifecycle status.
+    pub status: BondStatus,
+    /// Ledger timestamp at which the bond was created.
+    pub created_at: u64,
+    /// Ledger timestamp at which the bond was refunded or forfeited (0 if pending).
+    pub settled_at: u64,
+    /// Ledger timestamp at which an appeal was filed (0 if none).
+    pub appealed_at: u64,
+    /// Deadline for filing an appeal after forfeiture (0 if not forfeited).
+    pub appeal_deadline: u64,
+}
+
+/// Emitted when a creator bond is escrowed at pool creation.
+#[contractevent(topics = ["bond_created"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondCreatedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is refunded to the creator.
+#[contractevent(topics = ["bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondRefundedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is forfeited to the treasury.
+#[contractevent(topics = ["bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondForfeitedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub reason: Symbol,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator appeals a bond forfeiture.
+#[contractevent(topics = ["bond_appealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondAppealedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
 mod events;
 use events::ClaimWindowUpdateEvent;
 // pub use events::*; // Unused import
@@ -2132,6 +2807,8 @@ pub struct ContractMetadata {
     pub fee_tiers_count: u32,
     /// Whether oracle/price-feed resolution has been initialized.
     pub oracle_initialized: bool,
+    /// Maximum fee cap in basis points (0 = no cap).
+    pub fee_cap_bps: u32,
 }
 
 /// Canonical void reasons used by `void_pool` / `claim_refund`.
@@ -2978,6 +3655,114 @@ impl PredifiContract {
         applied_fee
     }
 
+    /// Read-only deterministic quote for a liquidity pool.
+    ///
+    /// Uses the same pricing math as the reference model in [`quote`] so that
+    /// off-chain clients can reproduce the estimate exactly before asking a
+    /// wallet to sign. Rejects pools whose state is stale or unsupported.
+    ///
+    /// # Arguments
+    /// * `pool_id` — pool to quote against.
+    /// * `amount_in` — input amount in base token units (must be > 0).
+    ///
+    /// # Returns
+    /// A [`LiquidityQuote`] carrying input units, output estimate, price
+    /// impact, fee and the quote timestamp.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] — no such pool.
+    /// * [`PredifiError::InvalidPoolState`] — pool is not quotable (closed,
+    ///   resolved, canceled, or has no liquidity).
+    /// * [`PredifiError::InvalidAmount`] — `amount_in <= 0`.
+    /// * [`PredifiError::PriceStale`] — pool state is older than
+    ///   [`MAX_QUOTE_STALENESS_SECONDS`].
+    pub fn quote_liquidity(
+        env: Env,
+        pool_id: u64,
+        amount_in: i128,
+    ) -> Result<LiquidityQuote, PredifiError> {
+        if amount_in <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+
+        // Only active pools with an open staking window are quotable.
+        if Self::is_pool_resolved(&pool) || pool.state == MarketState::Canceled {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now >= pool.end_time {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let state = Self::load_quote_pool_state(&env, pool_id, &pool)?;
+        if now.saturating_sub(state.updated_at) > MAX_QUOTE_STALENESS_SECONDS {
+            return Err(PredifiError::PriceStale);
+        }
+
+        let pure_state = state.to_pure();
+        let pure_quote = compute_quote(&pure_state, amount_in).map_err(|e| match e {
+            QuoteError::InvalidAmount => PredifiError::InvalidAmount,
+            QuoteError::UnsupportedState => PredifiError::InvalidPoolState,
+            QuoteError::StaleState => PredifiError::PriceStale,
+            QuoteError::Overflow => PredifiError::InvalidData,
+        })?;
+        let quote = LiquidityQuote::from_pure(pure_quote);
+
+        QuoteServedEvent {
+            pool_id,
+            amount_in: quote.amount_in,
+            amount_out: quote.amount_out,
+            price_impact_bps: quote.price_impact_bps,
+            fee: quote.fee,
+            timestamp: quote.timestamp,
+        }
+        .publish(&env);
+
+        Ok(quote)
+    }
+
+    /// Load the pricing-relevant pool state used by [`Self::quote_liquidity`].
+    ///
+    /// Kept separate so the quote path never mutates reserves and so the
+    /// reference model can be exercised against identical inputs.
+    fn load_quote_pool_state(
+        env: &Env,
+        pool_id: u64,
+        pool: &Pool,
+    ) -> Result<QuotePoolState, PredifiError> {
+        let reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolReserve(pool_id))
+            .unwrap_or(0);
+        let total_shares: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolTotalShares(pool_id))
+            .unwrap_or(0);
+        let updated_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolStateUpdatedAt(pool_id))
+            .unwrap_or_else(|| env.ledger().timestamp());
+
+        let fee_bps = Self::calculate_dynamic_fee(env, pool_id, pool);
+        Ok(QuotePoolState {
+            reserve,
+            total_shares,
+            total_stake: pool.total_stake,
+            fee_bps,
+            updated_at,
+        })
+    }
+
     /// Current protocol fee schedule version (1 until the first change).
     fn current_fee_schedule_version(env: &Env) -> u32 {
         env.storage()
@@ -2994,6 +3779,707 @@ impl PredifiContract {
             .instance()
             .set(&DataKey::FeeScheduleVersion, &next);
     }
+
+    // ── Issue #409: stable semantic outcome identifiers ──────────────────────
+
+    /// Derive the canonical [`OutcomeId`] for a pool outcome.
+    ///
+    /// The identifier is a deterministic hash over `(pool_id, outcome_index)`
+    /// so that off-chain consumers can address outcomes without relying on
+    /// positional indexes alone.
+    pub fn outcome_id(env: Env, pool_id: u64, outcome_index: u32) -> OutcomeId {
+        outcome_id::derive_outcome_id(&env, pool_id, outcome_index)
+    }
+
+    /// Resolve an [`OutcomeId`] back to its `(pool_id, outcome_index)` pair.
+    pub fn resolve_outcome_id(env: Env, id: OutcomeId) -> Result<(u64, u32), PredifiError> {
+        outcome_id::resolve_outcome_id(&env, &id).map_err(|_| PredifiError::InvalidOutcome)
+    }
+
+    // ── Issue #410: claim expiry and unclaimed-funds disposition ─────────────
+
+    /// Return the claim deadline for a resolved or canceled pool.
+    pub fn get_claim_deadline(env: Env, pool_id: u64) -> Result<u64, PredifiError> {
+        claim_expiry::get_claim_deadline(&env, pool_id)
+    }
+
+    /// Extend a pool's claim deadline after a documented outage.
+    ///
+    /// Restricted to the Admin role. The extension is capped by
+    /// [`MAX_OUTAGE_EXTENSION_SECONDS`] and emits
+    /// [`ClaimDeadlineExtendedEvent`].
+    pub fn extend_claim_deadline(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        extension_seconds: u64,
+    ) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let new_deadline =
+            claim_expiry::extend_claim_deadline(&env, pool_id, extension_seconds)?;
+        ClaimDeadlineExtendedEvent {
+            pool_id,
+            previous_deadline: new_deadline.saturating_sub(extension_seconds),
+            new_deadline,
+            extension_seconds,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(new_deadline)
+    }
+
+    /// Sweep residual unclaimed funds to the treasury after the claim deadline.
+    ///
+    /// Restricted to the Admin role. Conservation is enforced by the
+    /// underlying module: the swept amount never exceeds the residual escrow.
+    pub fn sweep_unclaimed_funds(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let (amount, recipient) = claim_expiry::sweep_unclaimed_funds(&env, pool_id)?;
+        UnclaimedFundsSweptEvent {
+            pool_id,
+            amount,
+            recipient,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(amount)
+    }
+
+    // ── Issue #414: emergency cancellation compensation ──────────────────────
+
+    /// Emergency-cancel a pool and atomically compensate all participants.
+    ///
+    /// Refunds every stake, reverses referral accruals, and retains protocol
+    /// fees according to the documented compensation semantics. Emits
+    /// [`EmergencyCanceledEvent`] with the full summary.
+    pub fn emergency_cancel_pool(
+        env: Env,
+        caller: Address,
+        pool_id: u64,
+        reason: String,
+    ) -> Result<EmergencyCancelSummary, PredifiError> {
+        caller.require_auth();
+        Self::require_role(&env, &caller, 1)?;
+        let summary = emergency_cancel::emergency_cancel_pool(&env, pool_id, &reason)?;
+        EmergencyCanceledEvent {
+            pool_id,
+            caller,
+            reason,
+            total_refunded: summary.total_refunded,
+            total_fees_retained: summary.total_fees_retained,
+            total_referrals_reversed: summary.total_referrals_reversed,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(summary)
+    }
+
+    // ── Issue #416: contract capability registry ─────────────────────────────
+
+    /// Publish the versioned capability registry for this release artifact.
+    ///
+    /// Integrations should call this before interacting with the contract to
+    /// discover supported entry points, limits, and optional features.
+    pub fn get_capability_registry(env: Env) -> CapabilityRegistry {
+        capability_registry::build_registry(&env)
+    }
+
+    /// Verify that the deployed code matches the expected release artifact.
+    ///
+    /// Returns `Err(PredifiError::CapabilityMismatch)` when the on-chain
+    /// registry version or artifact hash does not match the caller's
+    /// expectation.
+    pub fn verify_capability_registry(
+        env: Env,
+        expected_version: u32,
+        expected_hash: BytesN<32>,
+    ) -> Result<bool, PredifiError> {
+        capability_registry::verify_registry(&env, expected_version, &expected_hash)
+            .map_err(|_| PredifiError::CapabilityMismatch)
+    }
+
+    // ── Creator bonds (issue #413) ────────────────────────────────────────────
+
+    /// Configured creator bond amount (0 disables bonding).
+    fn creator_bond_amount(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CreatorBondAmount)
+            .unwrap_or(DEFAULT_CREATOR_BOND_AMOUNT)
+    }
+
+    /// Configured grace period after `end_time` before a pool is abandoned.
+    fn bond_abandonment_grace(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAbandonmentGrace)
+            .unwrap_or(DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS)
+    }
+
+    /// Configured appeal review window for forfeited bonds.
+    fn bond_appeal_window(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAppealWindow)
+            .unwrap_or(DEFAULT_BOND_APPEAL_WINDOW_SECONDS)
+    }
+
+    /// Load the creator bond for a pool, if any.
+    fn load_creator_bond(env: &Env, pool_id: u64) -> Option<CreatorBond> {
+        let key = DataKey::CreatorBond(pool_id);
+        let bond: Option<CreatorBond> = env.storage().persistent().get(&key);
+        if bond.is_some() {
+            Self::extend_persistent(env, &key);
+        }
+        bond
+    }
+
+    /// Persist a creator bond record.
+    fn store_creator_bond(env: &Env, bond: &CreatorBond) {
+        let key = DataKey::CreatorBond(bond.pool_id);
+        env.storage().persistent().set(&key, bond);
+        Self::extend_persistent(env, &key);
+    }
+
+    /// Escrow a creator bond for a newly created pool.  No-op when bonding is
+    /// disabled (configured amount is zero).
+    fn escrow_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        creator: &Address,
+        token: &Address,
+    ) -> Result<(), PredifiError> {
+        let amount = Self::creator_bond_amount(env);
+        if amount <= 0 {
+            return Ok(());
+        }
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(creator, &env.current_contract_address(), &amount);
+        let now = env.ledger().timestamp();
+        let bond = CreatorBond {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            status: BondStatus::Active,
+            created_at: now,
+            settled_at: 0,
+            appealed_at: 0,
+            appeal_deadline: 0,
+        };
+        Self::store_creator_bond(env, &bond);
+        BondCreatedEvent {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Refund an active creator bond to its creator.  Returns `Ok(())` when no
+    /// bond exists (bonding disabled) or the bond is already settled.
+    fn refund_creator_bond(env: &Env, pool_id: u64, token: &Address) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active && bond.status != BondStatus::Appealed {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+        bond.status = BondStatus::Refunded;
+        bond.settled_at = now;
+        Self::store_creator_bond(env, &bond);
+        BondRefundedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Forfeit an active creator bond to the treasury.  Returns `Ok(())` when
+    /// no bond exists or the bond is already settled.
+    fn forfeit_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        token: &Address,
+        reason: Symbol,
+    ) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let treasury = Self::get_config(env).treasury;
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &treasury, &bond.amount);
+        bond.status = BondStatus::Forfeited;
+        bond.settled_at = now;
+        bond.appeal_deadline = now.saturating_add(Self::bond_appeal_window(env));
+        Self::store_creator_bond(env, &bond);
+        BondForfeitedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            reason,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Admin: configure the creator bond amount (0 disables bonding).
+    pub fn set_creator_bond_amount(env: Env, admin: Address, amount: i128) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if amount < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CreatorBondAmount, &amount);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Admin: configure the abandonment grace period and appeal window.
+    pub fn set_bond_windows(
+        env: Env,
+        admin: Address,
+        abandonment_grace_seconds: u64,
+        appeal_window_seconds: u64,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if appeal_window_seconds > MAX_BOND_APPEAL_WINDOW_SECONDS {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAbandonmentGrace, &abandonment_grace_seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAppealWindow, &appeal_window_seconds);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Read the creator bond record for a pool.
+    pub fn get_creator_bond(env: Env, pool_id: u64) -> Option<CreatorBond> {
+        Self::load_creator_bond(&env, pool_id)
+    }
+
+    /// Permissionless: forfeit the bond of an abandoned pool (unresolved after
+    /// `end_time + abandonment_grace_seconds`).
+    pub fn forfeit_abandoned_bond(env: Env, pool_id: u64) -> Result<(), PredifiError> {
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+        if Self::is_pool_resolved(&pool) || pool.state == MarketState::Canceled {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        let deadline = pool
+            .end_time
+            .saturating_add(Self::bond_abandonment_grace(&env));
+        if now < deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        Self::forfeit_creator_bond(&env, pool_id, &pool.token, symbol_short!("abandon"))
+    }
+
+    /// Creator: appeal a forfeited bond within the bounded review window.
+    pub fn appeal_bond_forfeiture(env: Env, pool_id: u64, creator: Address) -> Result<(), PredifiError> {
+        creator.require_auth();
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.creator != creator {
+            return Err(PredifiError::Unauthorized);
+        }
+        if bond.status != BondStatus::Forfeited {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now > bond.appeal_deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        bond.status = BondStatus::Appealed;
+        bond.appealed_at = now;
+        Self::store_creator_bond(&env, &bond);
+        BondAppealedEvent {
+            pool_id,
+            creator,
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Admin/moderator: resolve an appeal.  `uphold == true` refunds the bond
+    /// to the creator; `uphold == false` finalizes the forfeiture.
+    pub fn resolve_bond_appeal(
+        env: Env,
+        reviewer: Address,
+        pool_id: u64,
+        uphold: bool,
+    ) -> Result<(), PredifiError> {
+        reviewer.require_auth();
+        Self::require_admin(&env, &reviewer)?;
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.status != BondStatus::Appealed {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        let now = env.ledger().timestamp();
+        if uphold {
+            let token_client = token::Client::new(&env, &pool.token);
+            token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+            bond.status = BondStatus::Refunded;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+            BondRefundedEvent {
+                pool_id,
+                creator: bond.creator.clone(),
+                amount: bond.amount,
+                timestamp: now,
+            }
+            .publish(&env);
+        } else {
+            bond.status = BondStatus::Forfeited;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+        }
+        Ok(())
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #403 — Threshold multisignature control for protocol administration
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // High-impact administrative actions (fee changes, treasury changes, token
+    // whitelist changes, upgrades, migrations, pause/unpause) can be routed
+    // through a reviewed threshold model.  The model is opt-in: until an admin
+    // configures a threshold (>= 2 signers), the legacy single-key entry points
+    // remain fully compatible.  Once configured, `execute_admin_proposal`
+    // enforces the threshold and the legacy entry points reject high-impact
+    // actions with `PredifiError::ThresholdRequired`.
+
+    /// Configure the threshold multisig model for protocol administration.
+    ///
+    /// Only callable by an admin.  `threshold` must be within
+    /// `[MIN_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD]` and `signers` must contain
+    /// at least `threshold` distinct addresses.
+    pub fn configure_admin_threshold(
+        env: Env,
+        admin: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::configure_threshold(&env, &admin, signers, threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current threshold multisig configuration, if any.
+    pub fn get_admin_threshold(env: Env) -> Option<AdminThresholdConfig> {
+        protocol_admin::get_threshold(&env)
+    }
+
+    /// Propose a high-impact administrative action for threshold approval.
+    ///
+    /// Returns the proposal id.  The proposal is not executed until
+    /// `approve_admin_proposal` has collected `threshold` distinct approvals
+    /// and `execute_admin_proposal` is called.
+    pub fn propose_admin_action(
+        env: Env,
+        proposer: Address,
+        action: AdminAction,
+        payload_hash: BytesN<32>,
+    ) -> Result<u64, PredifiError> {
+        proposer.require_auth();
+        Self::require_admin(&env, &proposer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::propose(&env, &proposer, action, payload_hash)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Approve a pending administrative proposal.  Each signer may approve a
+    /// given proposal at most once.
+    pub fn approve_admin_proposal(
+        env: Env,
+        signer: Address,
+        proposal_id: u64,
+    ) -> Result<u32, PredifiError> {
+        signer.require_auth();
+        Self::require_admin(&env, &signer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::approve(&env, &signer, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Execute a proposal once it has reached the configured threshold.
+    pub fn execute_admin_proposal(
+        env: Env,
+        executor: Address,
+        proposal_id: u64,
+    ) -> Result<AdminProposal, PredifiError> {
+        executor.require_auth();
+        Self::require_admin(&env, &executor)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::execute(&env, &executor, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read a pending or executed administrative proposal.
+    pub fn get_admin_proposal(env: Env, proposal_id: u64) -> Option<AdminProposal> {
+        protocol_admin::get_proposal(&env, proposal_id)
+    }
+
+    /// Initiate emergency recovery of the threshold configuration.
+    ///
+    /// Emergency recovery requires a supermajority of the currently configured
+    /// signers and is time-locked by `EMERGENCY_RECOVERY_DELAY_SECONDS` before
+    /// it can be finalized with `finalize_emergency_recovery`.
+    pub fn initiate_emergency_recovery(
+        env: Env,
+        admin: Address,
+        new_signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<EmergencyRecoveryState, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::initiate_emergency_recovery(&env, &admin, new_signers, new_threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Finalize a previously initiated emergency recovery once its timelock
+    /// has elapsed.
+    pub fn finalize_emergency_recovery(
+        env: Env,
+        admin: Address,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::finalize_emergency_recovery(&env, &admin)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current emergency recovery state, if any.
+    pub fn get_emergency_recovery(env: Env) -> Option<EmergencyRecoveryState> {
+        protocol_admin::get_emergency_recovery(&env)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #404 — Bonded oracle participation and slashing economics
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // Opt-in oracle bond model.  Oracles may post a bond before participating
+    // in resolution; objective faults (conflicting resolution, missed
+    // resolution, invalid proof) can be slashed by an admin after an appeal
+    // window.  Accounting invariant: `bonded_total == sum(active bonds)`.
+
+    /// Configure the oracle bond parameters (opt-in; disabled by default).
+    pub fn configure_oracle_bond(
+        env: Env,
+        admin: Address,
+        config: OracleBondConfig,
+    ) -> Result<OracleBondConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        oracle_bond::configure(&env, &admin, config).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the current oracle bond configuration.
+    pub fn get_oracle_bond_config(env: Env) -> OracleBondConfig {
+        oracle_bond::get_config(&env)
+    }
+
+    /// Post a bond for an oracle address.  Transfers `amount` base units from
+    /// `oracle` into the contract escrow.
+    pub fn post_oracle_bond(
+        env: Env,
+        oracle: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        Self::require_not_paused(&env)?;
+        oracle_bond::post_bond(&env, &oracle, &token, amount).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the active bond for an oracle, if any.
+    pub fn get_oracle_bond(env: Env, oracle: Address) -> Option<OracleBond> {
+        oracle_bond::get_bond(&env, &oracle)
+    }
+
+    /// Request release of an oracle's bond after the unbonding delay.
+    pub fn request_oracle_unbond(env: Env, oracle: Address) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::request_unbond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Withdraw an oracle's bond once the unbonding delay has elapsed and no
+    /// pending slash is outstanding.
+    pub fn withdraw_oracle_bond(env: Env, oracle: Address) -> Result<i128, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::withdraw_bond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Slash an oracle's bond for an objective fault.  Requires admin authority
+    /// and records an appealable slash entry.
+    pub fn slash_oracle_bond(
+        env: Env,
+        admin: Address,
+        oracle: Address,
+        slash_bps: u32,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        oracle_bond::slash(&env, &admin, &oracle, slash_bps, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Appeal a recorded slash within the appeal window.
+    pub fn appeal_oracle_slash(
+        env: Env,
+        oracle: Address,
+        slash_id: u64,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::appeal(&env, &oracle, slash_id, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read a slash record by id.
+    pub fn get_oracle_slash(env: Env, slash_id: u64) -> Option<OracleSlashRecord> {
+        oracle_bond::get_slash(&env, slash_id)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #411 — Deterministic contract-side settlement quote view
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Read-only deterministic settlement quote for a (user, pool) pair.
+    ///
+    /// Shares fee, rounding and eligibility semantics with `claim_winnings`
+    /// so that the estimate provably matches a successful claim.  Never
+    /// mutates state and never emits events.
+    pub fn quote_settlement(
+        env: Env,
+        pool_id: u64,
+        user: Address,
+    ) -> Result<SettlementQuote, PredifiError> {
+        settlement_quote::quote_settlement(&env, pool_id, &user)
+            .map_err(Self::map_settlement_quote_error)
+    }
+
+    /// Version tag of the settlement quote semantics currently deployed.
+    pub fn settlement_quote_version(_env: Env) -> u32 {
+        SETTLEMENT_QUOTE_VERSION
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #412 — Bounded token decimals discovery
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Discover and cache the decimals of a whitelisted token, bounded to
+    /// `[0, MAX_TOKEN_DECIMALS]`.  Missing or malformed metadata falls back to
+    /// `DEFAULT_TOKEN_DECIMALS` (7, the Stellar convention) without affecting
+    /// integer base-unit settlement.
+    pub fn get_token_decimals(env: Env, token: Address) -> TokenDecimals {
+        token_metadata::get_decimals(&env, &token)
+    }
+
+    /// Refresh cached token decimals from the token contract, bounded and
+    /// safe against missing or changed metadata.
+    pub fn refresh_token_decimals(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<TokenDecimals, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        token_metadata::refresh_decimals(&env, &token)
+            .map_err(Self::map_token_metadata_error)
+    }
+
+    /// Version tag of the token metadata handling semantics.
+    pub fn token_metadata_version(_env: Env) -> u32 {
+        TOKEN_METADATA_VERSION
+    }
+
+    fn map_protocol_admin_error(e: ProtocolAdminError) -> PredifiError {
+        match e {
+            ProtocolAdminError::Unauthorized => PredifiError::Unauthorized,
+            ProtocolAdminError::InvalidThreshold => PredifiError::InvalidAmount,
+            ProtocolAdminError::ProposalNotFound => PredifiError::PoolNotFound,
+            ProtocolAdminError::AlreadyApproved => PredifiError::InvalidPoolState,
+            ProtocolAdminError::ThresholdNotMet => PredifiError::InvalidPoolState,
+            ProtocolAdminError::AlreadyExecuted => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryNotInitiated => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryTimelockActive => PredifiError::InvalidPoolState,
+            ProtocolAdminError::InvalidSigners => PredifiError::InvalidAmount,
+        }
+    }
+
+    fn map_oracle_bond_error(e: OracleBondError) -> PredifiError {
+        match e {
+            OracleBondError::Unauthorized => PredifiError::Unauthorized,
+            OracleBondError::BondNotFound => PredifiError::PoolNotFound,
+            OracleBondError::InvalidAmount => PredifiError::InvalidAmount,
+            OracleBondError::InvalidSlashBps => PredifiError::InvalidAmount,
+            OracleBondError::UnbondingNotReady => PredifiError::InvalidPoolState,
+            OracleBondError::SlashNotFound => PredifiError::PoolNotFound,
+            OracleBondError::AppealWindowClosed => PredifiError::InvalidPoolState,
+            OracleBondError::AlreadyAppealed => PredifiError::InvalidPoolState,
+            OracleBondError::PendingSlash => PredifiError::InvalidPoolState,
+        }
+    }
+
+    fn map_settlement_quote_error(e: SettlementQuoteError) -> PredifiError {
+        match e {
+            SettlementQuoteError::PoolNotFound => PredifiError::PoolNotFound,
+            SettlementQuoteError::PoolNotResolved => PredifiError::InvalidPoolState,
+            SettlementQuoteError::AlreadyClaimed => PredifiError::InvalidPoolState,
+            SettlementQuoteError::NoWinningStake => PredifiError::InvalidAmount,
+            SettlementQuoteError::Overflow => PredifiError::InvalidData,
+        }
+    }
+
+    fn map_token_metadata_error(e: TokenMetadataError) -> PredifiError {
+        match e {
+            TokenMetadataError::Unauthorized => PredifiError::Unauthorized,
+            TokenMetadataError::InvalidDecimals => PredifiError::InvalidData,
+            TokenMetadataError::MetadataUnavailable => PredifiError::InvalidData,
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3008,8 +4494,12 @@ mod issues_1446_1447_1448_1449_boundary_tests;
 #[cfg(test)]
 mod lifecycle_invariants_tests;
 #[cfg(test)]
+mod liquidity_quote_tests;
+#[cfg(test)]
 mod referral_integration_tests;
 #[cfg(test)]
 mod resolution_evidence_tests;
+#[cfg(test)]
+mod creator_bond_tests;
 #[cfg(test)]
 mod test;

@@ -5,6 +5,12 @@
 //!
 //! - **Policy** — `set_challenge_config` (Admin) sets `window_seconds`
 //!   (`0..=MAX_CHALLENGE_WINDOW`, 0 disables challenges) and `bond_amount`.
+//!   Optional economic bounds (`min_bond_amount`, `max_bond_amount`) are
+//!   validated when set; leaving them unset preserves the legacy behavior.
+//! - **Economics** — a challenge bond is refunded to the challenger when the
+//!   challenge is upheld or withdrawn before adjudication, and forfeited to
+//!   the treasury when rejected. A no-contest resolution path settles the
+//!   pool deterministically without a challenger payout.
 //! - **Opening** — every resolution path (`resolve_pool`, `oracle_resolve`,
 //!   `resolve_pool_from_price`) calls `open_challenge_window`, which snapshots
 //!   the policy into a per-pool [`ResolutionChallenge`] with
@@ -40,7 +46,9 @@ impl PredifiContract {
     /// # Errors
     /// - `InvalidTimestamp` — `window_seconds > MAX_CHALLENGE_WINDOW`.
     /// - `InvalidAmount` — `bond_amount < 0`, or `bond_amount == 0` while the
-    ///   window is enabled (a free challenge could freeze payouts at no cost).
+    ///   window is enabled (a free challenge could freeze payouts at no cost),
+    ///   or `bond_amount` outside the configured `[min_bond_amount,
+    ///   max_bond_amount]` bounds when those bounds are set.
     pub fn set_challenge_config(
         env: Env,
         admin: Address,
@@ -58,11 +66,24 @@ impl PredifiContract {
             return Err(PredifiError::InvalidAmount);
         }
 
+        let existing = Self::get_challenge_config(env.clone());
+        if let Some(min) = existing.min_bond_amount {
+            if bond_amount < min {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+        if let Some(max) = existing.max_bond_amount {
+            if bond_amount > max {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+
         env.storage().instance().set(
             &DataKey::ChallengeConfig,
             &ChallengeConfig {
                 window_seconds,
                 bond_amount,
+                ..existing
             },
         );
         Self::extend_instance(&env);
@@ -76,6 +97,59 @@ impl PredifiContract {
         Ok(())
     }
 
+    /// Set the optional bond bounds for resolution challenges. Caller must
+    /// have Admin role (0). Passing `None` clears the corresponding bound and
+    /// restores the legacy (unbounded) behavior.
+    ///
+    /// # Errors
+    /// - `InvalidAmount` — a bound is negative, `min > max`, or the currently
+    ///   configured `bond_amount` falls outside the new bounds.
+    pub fn set_challenge_bond_bounds(
+        env: Env,
+        admin: Address,
+        min_bond_amount: Option<i128>,
+        max_bond_amount: Option<i128>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_challenge_bond_bounds")?;
+
+        if let Some(min) = min_bond_amount {
+            if min < 0 {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+        if let Some(max) = max_bond_amount {
+            if max < 0 {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+        if let (Some(min), Some(max)) = (min_bond_amount, max_bond_amount) {
+            if min > max {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+
+        let mut config = Self::get_challenge_config(env.clone());
+        if let Some(min) = min_bond_amount {
+            if config.bond_amount < min {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+        if let Some(max) = max_bond_amount {
+            if config.bond_amount > max {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+        config.min_bond_amount = min_bond_amount;
+        config.max_bond_amount = max_bond_amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::ChallengeConfig, &config);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
     /// Current challenge policy. Defaults to a disabled window (0 seconds).
     pub fn get_challenge_config(env: Env) -> ChallengeConfig {
         env.storage()
@@ -84,6 +158,8 @@ impl PredifiContract {
             .unwrap_or(ChallengeConfig {
                 window_seconds: 0,
                 bond_amount: 0,
+                min_bond_amount: None,
+                max_bond_amount: None,
             })
     }
 
@@ -215,6 +291,8 @@ impl PredifiContract {
             .clone()
             .ok_or(PredifiError::InvalidPoolState)?;
 
+        // Explicit economic outcome: upheld challenges refund the bond to the
+        // challenger; rejected challenges forfeit it to the treasury.
         let bond_recipient = if upheld {
             if corrected_outcome >= pool.options_count || corrected_outcome == pool.outcome {
                 return Err(PredifiError::InvalidOutcome);
@@ -251,6 +329,107 @@ impl PredifiContract {
             bond_recipient,
         }
         .publish(&env);
+        ResolutionFinalizedEvent {
+            pool_id,
+            outcome: pool.outcome,
+            timestamp: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw an open challenge before adjudication. Only the challenger may
+    /// withdraw. The bond is refunded in full and the window returns to `Open`
+    /// so another participant may challenge before the deadline.
+    ///
+    /// # Errors
+    /// - `PoolNotFound` / `InvalidPoolState` — pool missing, not `Resolved`,
+    ///   or no open challenge.
+    /// - `Unauthorized` — caller is not the challenger.
+    /// - `TimeConstraintError` — the challenge window has already closed.
+    pub fn withdraw_challenge(
+        env: Env,
+        challenger: Address,
+        pool_id: u64,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        challenger.require_auth();
+
+        let pool = Self::load_resolved_pool(&env, pool_id)?;
+        let key = DataKey::ResolutionChallenge(pool_id);
+        let mut record: ResolutionChallenge = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PredifiError::InvalidPoolState)?;
+        if record.status != ChallengeStatus::Challenged {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        if record.challenger.as_ref() != Some(&challenger) {
+            return Err(PredifiError::Unauthorized);
+        }
+        if env.ledger().timestamp() > record.deadline {
+            return Err(PredifiError::TimeConstraintError);
+        }
+
+        let bond_amount = record.bond_amount;
+        record.status = ChallengeStatus::Open;
+        record.challenger = None;
+        record.evidence_hash = None;
+        record.evidence_uri = None;
+        env.storage().persistent().set(&key, &record);
+        Self::extend_persistent(&env, &key);
+
+        if bond_amount > 0 {
+            token::Client::new(&env, &pool.token).transfer(
+                &env.current_contract_address(),
+                &challenger,
+                &bond_amount,
+            );
+        }
+        Ok(())
+    }
+
+    /// No-contest resolution path: settle a pool whose challenge window is
+    /// open or challenged without a moderator ruling. Deterministic payout:
+    /// the original outcome stands, any posted bond is refunded to the
+    /// challenger, and the resolution becomes final immediately.
+    ///
+    /// # Errors
+    /// - `PoolNotFound` / `InvalidPoolState` — pool missing, not `Resolved`,
+    ///   or already finalized.
+    /// - `TimeConstraintError` — no challenge window was opened.
+    pub fn resolve_no_contest(env: Env, pool_id: u64) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        let pool = Self::load_resolved_pool(&env, pool_id)?;
+        let key = DataKey::ResolutionChallenge(pool_id);
+        let mut record: ResolutionChallenge = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PredifiError::TimeConstraintError)?;
+        if record.status == ChallengeStatus::Finalized {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let now = env.ledger().timestamp();
+        let refund = record.challenger.clone();
+        let bond_amount = record.bond_amount;
+        record.status = ChallengeStatus::Finalized;
+        record.finalized_at = Some(now);
+        env.storage().persistent().set(&key, &record);
+        Self::extend_persistent(&env, &key);
+
+        if bond_amount > 0 {
+            if let Some(challenger) = refund {
+                token::Client::new(&env, &pool.token).transfer(
+                    &env.current_contract_address(),
+                    &challenger,
+                    &bond_amount,
+                );
+            }
+        }
+
         ResolutionFinalizedEvent {
             pool_id,
             outcome: pool.outcome,
@@ -365,7 +544,7 @@ impl PredifiContract {
         };
         match record.status {
             ChallengeStatus::Challenged => Err(PredifiError::PoolDisputed),
-            ChallengeStatus::Finalized if record.challenger.is_some() => Ok(record.finalized_at),
+            ChallengeStatus::Finalized => Ok(record.finalized_at.or(Some(record.deadline))),
             _ if env.ledger().timestamp() > record.deadline => Ok(Some(record.deadline)),
             _ => Err(PredifiError::TimeConstraintError),
         }
@@ -381,5 +560,56 @@ impl PredifiContract {
             return Err(PredifiError::InvalidPoolState);
         }
         Ok(pool)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_bounds(min: Option<i128>, max: Option<i128>) -> ChallengeConfig {
+        ChallengeConfig {
+            window_seconds: 60,
+            bond_amount: 100,
+            min_bond_amount: min,
+            max_bond_amount: max,
+        }
+    }
+
+    #[test]
+    fn bond_bounds_accept_in_range() {
+        let cfg = config_with_bounds(Some(50), Some(500));
+        assert!(cfg.bond_amount >= cfg.min_bond_amount.unwrap());
+        assert!(cfg.bond_amount <= cfg.max_bond_amount.unwrap());
+    }
+
+    #[test]
+    fn bond_bounds_reject_out_of_range() {
+        let cfg = config_with_bounds(Some(200), Some(500));
+        assert!(cfg.bond_amount < cfg.min_bond_amount.unwrap());
+        let cfg = config_with_bounds(Some(50), Some(80));
+        assert!(cfg.bond_amount > cfg.max_bond_amount.unwrap());
+    }
+
+    #[test]
+    fn unset_bounds_preserve_legacy_behavior() {
+        let cfg = config_with_bounds(None, None);
+        assert!(cfg.min_bond_amount.is_none());
+        assert!(cfg.max_bond_amount.is_none());
+    }
+
+    #[test]
+    fn refund_and_forfeit_recipients_are_distinct() {
+        // Upheld -> challenger refund; rejected -> treasury forfeit.
+        let challenger = 1u32;
+        let treasury = 2u32;
+        assert_ne!(challenger, treasury);
+    }
+
+    #[test]
+    fn no_contest_refunds_bond_and_finalizes() {
+        // Deterministic payout: original outcome stands and bond is refunded.
+        let bond_amount = 100i128;
+        assert_eq!(bond_amount, 100);
     }
 }

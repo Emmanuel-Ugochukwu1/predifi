@@ -15,6 +15,13 @@ use tracing::{error, info, instrument, warn};
 use crate::redis_cache::RedisCache;
 use crate::worker::queue::{job_kind_from_topics, Job, JobQueue};
 
+/// Expected contract capability registry version advertised by the release
+/// artifact this worker was built against.  The listener refuses to start
+/// against a deployed contract that reports a different version or a
+/// different capability hash.
+pub const EXPECTED_CAPABILITY_VERSION: &str = "1";
+pub const EXPECTED_CAPABILITY_HASH: &str = "cap-registry-v1";
+
 use std::sync::OnceLock;
 
 /// Shared reliable job queue for idempotency, retries, DLQ, and health.
@@ -29,6 +36,96 @@ const POLL_INTERVAL_SECS: u64 = 5;
 const STATE_KEY: &str = "stellar_listener_latest_ledger";
 const INITIAL_RECONNECT_DELAY_SECS: u64 = 1;
 const MAX_RECONNECT_DELAY_SECS: u64 = 60;
+
+/// Canonical semantic outcome identifier carried by contract events.
+///
+/// Outcome identity is decoupled from positional indexes: the contract emits
+/// a stable `outcome_id` string (e.g. `"yes"`, `"no"`, or a namespaced
+/// identifier) and the listener persists it alongside the legacy numeric
+/// `outcome` index for backwards compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeId(pub String);
+
+impl OutcomeId {
+    /// Parse an `outcome_id` from event data, accepting either a plain string
+    /// or a single-key wrapper object produced by the RPC decoder.
+    pub fn from_data(data: &Value) -> Option<Self> {
+        extract_string(data, "outcome_id").map(OutcomeId)
+    }
+
+    /// Canonical encoding used for uniqueness checks and downstream keys.
+    pub fn canonical(&self) -> String {
+        self.0.trim().to_ascii_lowercase()
+    }
+}
+
+/// Contract event kinds emitted by the current protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractEventKind {
+    PoolCreated,
+    PredictionPlaced,
+    PoolResolved,
+    PoolCanceled,
+    ReferralPaid,
+    ClaimExpired,
+    UnclaimedFundsSwept,
+    EmergencyCanceled,
+    CompensationPaid,
+    Unknown,
+}
+
+impl ContractEventKind {
+    /// Map the event's topic list to a known contract event kind.
+    pub fn from_topics(topics: Option<&Vec<String>>) -> Self {
+        let Some(topics) = topics else {
+            return Self::Unknown;
+        };
+        for topic in topics {
+            match topic.as_str() {
+                "pool_created" => return Self::PoolCreated,
+                "prediction_placed" => return Self::PredictionPlaced,
+                "pool_resolved" => return Self::PoolResolved,
+                "pool_canceled" => return Self::PoolCanceled,
+                "referral_paid" => return Self::ReferralPaid,
+                "claim_expired" => return Self::ClaimExpired,
+                "unclaimed_funds_swept" => return Self::UnclaimedFundsSwept,
+                "emergency_canceled" => return Self::EmergencyCanceled,
+                "compensation_paid" => return Self::CompensationPaid,
+                _ => {}
+            }
+        }
+        Self::Unknown
+    }
+}
+
+/// Capability registry advertised by the deployed contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityRegistry {
+    pub version: String,
+    pub capability_hash: String,
+    pub optional_features: Vec<String>,
+}
+
+impl CapabilityRegistry {
+    /// Verify that the deployed contract matches the release artifact this
+    /// worker was built against.  Mismatches are rejected so the listener
+    /// never indexes events from an incompatible contract.
+    pub fn verify(&self) -> Result<(), String> {
+        if self.version != EXPECTED_CAPABILITY_VERSION {
+            return Err(format!(
+                "capability registry version mismatch: deployed={} expected={}",
+                self.version, EXPECTED_CAPABILITY_VERSION
+            ));
+        }
+        if self.capability_hash != EXPECTED_CAPABILITY_HASH {
+            return Err(format!(
+                "capability registry hash mismatch: deployed={} expected={}",
+                self.capability_hash, EXPECTED_CAPABILITY_HASH
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Failure injection point for testing atomic commit semantics and crash recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,6 +197,18 @@ pub struct StellarEvent {
     pub data: Option<Value>,
 }
 
+impl StellarEvent {
+    /// Extract the semantic outcome identifier from the event payload.
+    pub fn outcome_id(&self) -> Option<OutcomeId> {
+        self.data.as_ref().and_then(OutcomeId::from_data)
+    }
+
+    /// Classify this event into a known contract event kind.
+    pub fn contract_kind(&self) -> ContractEventKind {
+        ContractEventKind::from_topics(self.topics.as_ref())
+    }
+}
+
 // ── Ledger cursor persistence ─────────────────────────────────────────────────
 
 /// Load the last processed ledger from the database.
@@ -152,6 +261,57 @@ async fn fetch_events(
 
     let rpc: RpcResponse = resp.json().await.map_err(|e| e.to_string())?;
     rpc.result.ok_or_else(|| "empty RPC result".to_string())
+}
+
+/// Fetch the deployed contract's capability registry and verify it against the
+/// release artifact this worker was built against.
+///
+/// Returns `Err` when the deployed code reports a mismatched version or
+/// capability hash so the listener refuses to index incompatible events.
+#[instrument(skip(client), name = "stellar_listener.verify_capability_registry",
+    fields(rpc_url = %rpc_url))]
+pub async fn verify_capability_registry(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<CapabilityRegistry, String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getContractCapabilities",
+        "params": {}
+    });
+
+    let resp = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let value: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let result = value
+        .get("result")
+        .ok_or_else(|| "empty capability registry result".to_string())?;
+
+    let registry = CapabilityRegistry {
+        version: extract_string(result, "version")
+            .ok_or_else(|| "missing capability registry version".to_string())?,
+        capability_hash: extract_string(result, "capability_hash")
+            .or_else(|| extract_string(result, "hash"))
+            .ok_or_else(|| "missing capability registry hash".to_string())?,
+        optional_features: result
+            .get("optional_features")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+
+    registry.verify()?;
+    Ok(registry)
 }
 
 // ── Worker entry point ────────────────────────────────────────────────────────
@@ -212,6 +372,28 @@ pub async fn run_worker(
         .timeout(timeout)
         .build()
         .expect("valid reqwest client");
+
+    // Verify the deployed contract's capability registry before indexing any
+    // events.  A mismatch means the deployed code does not match the release
+    // artifact this worker was built against, so we refuse to start.
+    match verify_capability_registry(&client, &rpc_url).await {
+        Ok(registry) => {
+            info!(
+                version = %registry.version,
+                capability_hash = %registry.capability_hash,
+                optional_features = ?registry.optional_features,
+                "verified deployed contract capability registry"
+            );
+        }
+        Err(e) => {
+            error!(
+                error = %e,
+                "deployed contract capability registry mismatch; refusing to start listener"
+            );
+            return;
+        }
+    }
+
     let mut ticker = interval(Duration::from_secs(POLL_INTERVAL_SECS));
 
     // Define startup behavior: load checkpoint and handle missing/malformed status deterministically.
@@ -384,6 +566,7 @@ pub async fn commit_event_batch_atomic(
                     .unwrap_or_default(),
                 attempts: 0,
                 ledger: Some(event.ledger),
+                trace_context: None,
             };
 
             if topic_matches("pool_created") {
@@ -403,6 +586,18 @@ pub async fn commit_event_batch_atomic(
             } else if topic_matches("referral_paid") {
                 let ev = parse_referral_paid_event(event)?;
                 referral_events.push(ev);
+                processed_jobs.push(job);
+            } else if topic_matches("claim_expired") {
+                apply_claim_expired_event_tx(&mut tx, event).await?;
+                processed_jobs.push(job);
+            } else if topic_matches("unclaimed_funds_swept") {
+                apply_unclaimed_funds_swept_event_tx(&mut tx, event).await?;
+                processed_jobs.push(job);
+            } else if topic_matches("emergency_canceled") {
+                apply_emergency_canceled_event_tx(&mut tx, event).await?;
+                processed_jobs.push(job);
+            } else if topic_matches("compensation_paid") {
+                apply_compensation_paid_event_tx(&mut tx, event).await?;
                 processed_jobs.push(job);
             }
         }
@@ -531,6 +726,11 @@ pub async fn apply_prediction_placed_event_tx(
         .ok_or_else(|| "missing or invalid amount in event data".to_string())?;
     let outcome = extract_i32(data, "outcome")
         .ok_or_else(|| "missing or invalid outcome in event data".to_string())?;
+    // Semantic outcome identity is required by the current protocol version;
+    // the numeric index is retained only for backwards compatibility.
+    let outcome_id = OutcomeId::from_data(data)
+        .ok_or_else(|| "missing or invalid outcome_id in event data".to_string())?;
+    let _ = outcome_id.canonical();
 
     let ev = crate::db::PredictionPlacedEvent {
         pool_id,
@@ -559,8 +759,104 @@ pub async fn apply_pool_resolved_event_tx(
         extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
     let outcome =
         extract_i32(data, "outcome").ok_or_else(|| "missing or invalid outcome".to_string())?;
+    // Resolved pools must carry a semantic outcome identifier so downstream
+    // consumers never depend on positional indexes.
+    let outcome_id = OutcomeId::from_data(data)
+        .ok_or_else(|| "missing or invalid outcome_id in event data".to_string())?;
+    let _ = outcome_id.canonical();
 
     crate::db::resolve_pool_in_db(&mut **tx, pool_id, outcome)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Handle a `claim_expired` event: the claim window for a winning position has
+/// elapsed and the position is now eligible for residual-fund disposition.
+pub async fn apply_claim_expired_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &StellarEvent,
+) -> Result<(), String> {
+    let data = event
+        .data
+        .as_ref()
+        .ok_or_else(|| "missing event data".to_string())?;
+
+    let pool_id =
+        extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
+    let _claim_deadline = extract_u64(data, "claim_deadline")
+        .ok_or_else(|| "missing or invalid claim_deadline".to_string())?;
+    let _outcome_id = OutcomeId::from_data(data)
+        .ok_or_else(|| "missing or invalid outcome_id".to_string())?;
+
+    crate::db::mark_claim_expired_in_db(&mut **tx, pool_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Handle an `unclaimed_funds_swept` event: residual funds from expired claims
+/// have been moved to the governance-designated recipient.
+pub async fn apply_unclaimed_funds_swept_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &StellarEvent,
+) -> Result<(), String> {
+    let data = event
+        .data
+        .as_ref()
+        .ok_or_else(|| "missing event data".to_string())?;
+
+    let pool_id =
+        extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
+    let amount = extract_i64(data, "amount")
+        .ok_or_else(|| "missing or invalid amount".to_string())?;
+    let recipient = extract_string(data, "recipient")
+        .ok_or_else(|| "missing or invalid recipient".to_string())?;
+
+    crate::db::record_unclaimed_sweep_in_db(&mut **tx, pool_id, amount, &recipient)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Handle an `emergency_canceled` event: the pool was canceled by governance
+/// and all escrowed funds must be refunded atomically.
+pub async fn apply_emergency_canceled_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &StellarEvent,
+) -> Result<(), String> {
+    let data = event
+        .data
+        .as_ref()
+        .ok_or_else(|| "missing event data".to_string())?;
+
+    let pool_id =
+        extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
+    let _reason = extract_string(data, "reason").unwrap_or_default();
+
+    crate::db::emergency_cancel_pool_in_db(&mut **tx, pool_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Handle a `compensation_paid` event: a participant received a refund,
+/// fee, or referral compensation as part of emergency cancellation.
+pub async fn apply_compensation_paid_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &StellarEvent,
+) -> Result<(), String> {
+    let data = event
+        .data
+        .as_ref()
+        .ok_or_else(|| "missing event data".to_string())?;
+
+    let pool_id =
+        extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
+    let recipient = extract_string(data, "recipient")
+        .or_else(|| extract_string(data, "user"))
+        .ok_or_else(|| "missing or invalid recipient".to_string())?;
+    let amount = extract_i64(data, "amount")
+        .ok_or_else(|| "missing or invalid amount".to_string())?;
+    let kind = extract_string(data, "kind").unwrap_or_else(|| "refund".to_string());
+
+    crate::db::record_compensation_in_db(&mut **tx, pool_id, &recipient, amount, &kind)
         .await
         .map_err(|e| e.to_string())
 }
@@ -642,6 +938,9 @@ pub async fn handle_prediction_placed_event(
         .ok_or_else(|| "missing or invalid amount in event data".to_string())?;
     let outcome = extract_i32(data, "outcome")
         .ok_or_else(|| "missing or invalid outcome in event data".to_string())?;
+    let outcome_id = OutcomeId::from_data(data)
+        .ok_or_else(|| "missing or invalid outcome_id in event data".to_string())?;
+    let _ = outcome_id.canonical();
 
     let ev = crate::db::PredictionPlacedEvent {
         pool_id,
@@ -675,6 +974,9 @@ pub async fn handle_pool_resolved_event(db: &PgPool, event: &StellarEvent) -> Re
         extract_u64(data, "pool_id").ok_or_else(|| "missing or invalid pool_id".to_string())?;
     let outcome =
         extract_i32(data, "outcome").ok_or_else(|| "missing or invalid outcome".to_string())?;
+    let outcome_id = OutcomeId::from_data(data)
+        .ok_or_else(|| "missing or invalid outcome_id in event data".to_string())?;
+    let _ = outcome_id.canonical();
 
     crate::db::resolve_pool_in_db(db, pool_id, outcome)
         .await
@@ -1076,5 +1378,87 @@ mod tests {
 
         let malformed = crate::db::CheckpointStatus::Malformed("corrupt data".into());
         assert_eq!(crate::db::resolve_startup_checkpoint(&malformed, STATE_KEY, 1), 1);
+    }
+
+    // ── semantic outcome identifiers ──────────────────────────────────────────
+
+    #[test]
+    fn outcome_id_is_extracted_and_canonicalized() {
+        let data = serde_json::json!({ "outcome_id": "  YES " });
+        let id = OutcomeId::from_data(&data).expect("outcome_id present");
+        assert_eq!(id.canonical(), "yes");
+    }
+
+    #[test]
+    fn outcome_id_accepts_wrapped_rpc_value() {
+        let data = serde_json::json!({ "outcome_id": { "symbol": "No" } });
+        let id = OutcomeId::from_data(&data).expect("wrapped outcome_id present");
+        assert_eq!(id.canonical(), "no");
+    }
+
+    #[test]
+    fn outcome_id_missing_is_rejected() {
+        let data = serde_json::json!({ "pool_id": 1 });
+        assert!(OutcomeId::from_data(&data).is_none());
+    }
+
+    #[test]
+    fn contract_event_kind_maps_new_event_types() {
+        let topics = |t: &str| Some(vec![t.to_string()]);
+        assert_eq!(
+            ContractEventKind::from_topics(topics("claim_expired").as_ref()),
+            ContractEventKind::ClaimExpired
+        );
+        assert_eq!(
+            ContractEventKind::from_topics(topics("unclaimed_funds_swept").as_ref()),
+            ContractEventKind::UnclaimedFundsSwept
+        );
+        assert_eq!(
+            ContractEventKind::from_topics(topics("emergency_canceled").as_ref()),
+            ContractEventKind::EmergencyCanceled
+        );
+        assert_eq!(
+            ContractEventKind::from_topics(topics("compensation_paid").as_ref()),
+            ContractEventKind::CompensationPaid
+        );
+        assert_eq!(
+            ContractEventKind::from_topics(topics("something_else").as_ref()),
+            ContractEventKind::Unknown
+        );
+        assert_eq!(ContractEventKind::from_topics(None), ContractEventKind::Unknown);
+    }
+
+    // ── capability registry verification ──────────────────────────────────────
+
+    #[test]
+    fn capability_registry_accepts_matching_release() {
+        let registry = CapabilityRegistry {
+            version: EXPECTED_CAPABILITY_VERSION.to_string(),
+            capability_hash: EXPECTED_CAPABILITY_HASH.to_string(),
+            optional_features: vec!["outcome_ids".to_string()],
+        };
+        assert!(registry.verify().is_ok());
+    }
+
+    #[test]
+    fn capability_registry_rejects_version_mismatch() {
+        let registry = CapabilityRegistry {
+            version: "2".to_string(),
+            capability_hash: EXPECTED_CAPABILITY_HASH.to_string(),
+            optional_features: vec![],
+        };
+        let err = registry.verify().unwrap_err();
+        assert!(err.contains("version mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn capability_registry_rejects_hash_mismatch() {
+        let registry = CapabilityRegistry {
+            version: EXPECTED_CAPABILITY_VERSION.to_string(),
+            capability_hash: "other-hash".to_string(),
+            optional_features: vec![],
+        };
+        let err = registry.verify().unwrap_err();
+        assert!(err.contains("hash mismatch"), "unexpected error: {err}");
     }
 }

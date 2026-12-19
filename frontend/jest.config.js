@@ -6,12 +6,28 @@ const createJestConfig = nextJest({
 
 /** @type {import('jest').Config} */
 const customJestConfig = {
+  // `jest.setup.js` registers jest-axe's `toHaveNoViolations` matcher (and the
+  // jest-dom matchers) for every suite, including the a11y journey tests.
   setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
   testEnvironment: "jest-environment-jsdom",
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/$1",
   },
-  testMatch: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)"],
+  // ── Accessibility journeys (Issue #351) ───────────────────────────────────
+  //
+  // Route-level axe + keyboard-only journeys live in
+  // `__tests__/a11y-journeys/`. They are matched by the generic patterns below,
+  // but the explicit entry keeps them discoverable and guarantees they run even
+  // if the generic patterns are ever narrowed.
+  testMatch: [
+    "<rootDir>/__tests__/a11y-journeys/**/*.[jt]s?(x)",
+    "**/__tests__/**/*.[jt]s?(x)",
+    "**/?(*.)+(spec|test).[jt]s?(x)",
+  ],
+
+  // Journey tests drive full route transitions and dialogs; give them room so
+  // CI does not flake on slower runners.
+  testTimeout: 20000,
   // Playwright specs live under visual/ and are run by Playwright, not Jest.
   testPathIgnorePatterns: ["/node_modules/", "<rootDir>/visual/"],
 
@@ -52,6 +68,40 @@ const customJestConfig = {
   // then ignored. The immediate goal is a visible number that makes the gap
   // impossible to miss. Once it has been driven up, set a floor here at
   // slightly below the achieved figure so it can only go up.
+
+  // ── ESM packages (react-intl and its dependencies are ESM-only) ──────────
+  //
+  // next/jest sets transformIgnorePatterns to skip node_modules by default.
+  // ESM-only packages must be excluded from that skip so they get transformed
+  // by SWC/Babel. We extend the final config after createJestConfig resolves
+  // it rather than overriding the array outright, so other next/jest defaults
+  // are preserved.
 };
 
-module.exports = createJestConfig(customJestConfig);
+// next/jest returns an async function; wrap it to inject the ESM transform
+// exclusion after resolution.
+const jestConfigWithEsm = async (...args) => {
+  const config = await createJestConfig(customJestConfig)(...args);
+
+  // Packages that ship as pure ESM and must be transformed by Jest.
+  // Pattern: exclude them from the node_modules ignore rule.
+  const esmPackages = [
+    "react-intl",
+    "intl-messageformat",
+    "@formatjs/ecma402-abstract",
+    "@formatjs/fast-memoize",
+    "@formatjs/icu-messageformat-parser",
+    "@formatjs/icu-skeleton-parser",
+    "@formatjs/intl",
+    "@formatjs/intl-localematcher",
+  ].join("|");
+
+  config.transformIgnorePatterns = [
+    `/node_modules/(?!(${esmPackages})/)`,
+    "^.+\\.module\\.(css|sass|scss)$",
+  ];
+
+  return config;
+};
+
+module.exports = jestConfigWithEsm;

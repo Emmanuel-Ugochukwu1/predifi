@@ -234,6 +234,8 @@ fn fixture_upgrade_preserves_balances_and_permissions() {
 
     // ---- Perform upgrade ----
     let new_wasm = dummy_wasm_hash(&fx.env);
+    fx.client.propose_upgrade(&fx.admin, &new_wasm, &soroban_sdk::String::from_str(&fx.env, "test upgrade"));
+    fx.env.ledger().with_mut(|l| l.timestamp += crate::constants::UPGRADE_TIMELOCK_SECONDS);
     fx.client.upgrade_contract(&fx.admin, &new_wasm);
     fx.client.migrate_state(&fx.admin);
 
@@ -286,6 +288,8 @@ fn fixture_continued_claims_after_upgrade() {
 
     // Upgrade first
     let new_wasm = dummy_wasm_hash(&fx.env);
+    fx.client.propose_upgrade(&fx.admin, &new_wasm, &soroban_sdk::String::from_str(&fx.env, "test upgrade"));
+    fx.env.ledger().with_mut(|l| l.timestamp += crate::constants::UPGRADE_TIMELOCK_SECONDS);
     fx.client.upgrade_contract(&fx.admin, &new_wasm);
     fx.client.migrate_state(&fx.admin);
 
@@ -340,6 +344,8 @@ fn fixture_double_migration_is_idempotent() {
     let fx = seed_v1_fixture();
 
     let new_wasm = dummy_wasm_hash(&fx.env);
+    fx.client.propose_upgrade(&fx.admin, &new_wasm, &soroban_sdk::String::from_str(&fx.env, "test upgrade"));
+    fx.env.ledger().with_mut(|l| l.timestamp += crate::constants::UPGRADE_TIMELOCK_SECONDS);
     fx.client.upgrade_contract(&fx.admin, &new_wasm);
 
     let balance_before = fx.token.balance(&fx.client.address);

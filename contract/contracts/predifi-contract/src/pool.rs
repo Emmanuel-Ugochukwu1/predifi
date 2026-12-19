@@ -4,22 +4,111 @@
 //! Storage retention: see `RETENTION_*` constants and `bump_ttl` /
 //! `extend_persistent` / `extend_temporary` helpers in `lib.rs`.
 
-use soroban_sdk::{contractimpl, log, token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{contractimpl, log, token, Address, Bytes, Env, String, Symbol, Vec};
 
 use crate::gas_opt;
 // NB: a merge conflict once duplicated this whole `use` block (upstream #167/#163)
 // which made `cargo test` fail with E0252 name-collision errors; keep it merged.
 use crate::{
-    Config, DataKey, FeeSchedule, FeeScheduleSnapshotEvent, InitialLiquidityProvidedEvent,
-    MarketOracleConfig, MarketOracleConfiguredEvent, MarketState, MaxTotalStakeIncreasedEvent,
-    Pool, PoolCanceledEvent, PoolConfig, PoolCreatedEvent, PoolDescriptionUpdatedEvent,
+    allocate_fees, total_allocated, validate_bootstrap_depth, BootstrapError, Config, DataKey,
+    FeeAllocationError, FeeSchedule, FeeScheduleSnapshotEvent, InitialLiquidityProvidedEvent,
+    LiquidityAccounting, LiquidityDepositedEvent, LiquidityWithdrawnEvent, LpLedger,
+    MarketOracleConfig, MarketOracleConfiguredEvent, MarketState, MaxTotalStakeIncreasedEvent, Pool,
+    PoolCanceledEvent, PoolConfig, PoolCreatedEvent, PoolDescriptionUpdatedEvent,
     PoolDisputedEvent, PoolReadyForResolutionEvent, PoolResolvedDiagEvent, PoolResolvedEvent,
     PoolStats, PredifiContract, PredifiContractArgs, PredifiContractClient, PredifiError,
-    ResolutionConflictEvent, ResolutionVoteCastEvent, StakeLimitsUpdatedEvent, StakingClosedEvent,
-    CANCELATION_DELAY, DEFAULT_MIN_POOL_DURATION, EMERGENCY_CANCEL_MULTISIG_THRESHOLD,
-    INITIAL_LIQUIDITY_SAFETY_MARGIN_BPS, MAX_AGGREGATE_STAKE_PER_POOL, MAX_INITIAL_LIQUIDITY,
-    MAX_OPTIONS_COUNT, MAX_OUTCOMES_PER_POOL, MAX_POOL_DURATION, UNRESOLVED_OUTCOME,
+    ProviderInput, ResolutionConflictEvent, ResolutionVoteCastEvent, StakeLimitsUpdatedEvent,
+    StakingClosedEvent, CANCELATION_DELAY, DEFAULT_MIN_POOL_DURATION,
+    EMERGENCY_CANCEL_MULTISIG_THRESHOLD, INITIAL_LIQUIDITY_SAFETY_MARGIN_BPS,
+    MAX_AGGREGATE_STAKE_PER_POOL, MAX_OUTCOMES_PER_POOL, MAX_POOL_DURATION, UNRESOLVED_OUTCOME,
 };
+
+/// Stable semantic identifier for a market outcome (issue #409).
+///
+/// Decouples outcome identity from its positional index so that outcome
+/// identity survives reordering, insertion, or migration of the legacy
+/// positional representation. The value is a deterministic, collision-resistant
+/// 32-byte digest of `(pool_id, canonicalized_label)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OutcomeId(pub Bytes);
+
+impl OutcomeId {
+    /// Length in bytes of the canonical `OutcomeId` encoding.
+    pub const LEN: u32 = 32;
+
+    /// Canonicalize an outcome label before hashing.
+    ///
+    /// Canonicalization is intentionally conservative and deterministic:
+    /// - leading and trailing ASCII whitespace (space, tab, CR, LF) is trimmed;
+    /// - runs of internal ASCII whitespace are collapsed to a single space;
+    /// - ASCII letters are lowercased.
+    ///
+    /// Non-ASCII bytes are preserved verbatim so that labels remain
+    /// distinguishable and the transformation is stable across platforms.
+    pub fn canonicalize_label(env: &Env, label: &String) -> Bytes {
+        let raw = label.to_bytes();
+        let len = raw.len();
+        let mut out = Bytes::new(env);
+        let mut pending_space = false;
+        let mut started = false;
+
+        for i in 0..len {
+            let b = raw.get(i).unwrap_or(0);
+            let is_ws = b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+            if is_ws {
+                if started {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                out.push_back(b' ');
+                pending_space = false;
+            }
+            started = true;
+            let normalized = if b.is_ascii_uppercase() { b + 32 } else { b };
+            out.push_back(normalized);
+        }
+
+        out
+    }
+
+    /// Derive the canonical `OutcomeId` for `(pool_id, label)`.
+    ///
+    /// The encoding is `sha256(pool_id_be_bytes || 0x00 || canonical_label)`.
+    /// Including the pool id guarantees that identical labels in different
+    /// pools produce distinct identifiers, and the separator byte prevents
+    /// ambiguity between the pool id prefix and the label bytes.
+    pub fn derive(env: &Env, pool_id: u64, label: &String) -> OutcomeId {
+        let canonical = Self::canonicalize_label(env, label);
+        let mut preimage = Bytes::new(env);
+        for shift in (0..8u32).rev() {
+            preimage.push_back(((pool_id >> (shift * 8)) & 0xFF) as u8);
+        }
+        preimage.push_back(0u8);
+        let clen = canonical.len();
+        for i in 0..clen {
+            preimage.push_back(canonical.get(i).unwrap_or(0));
+        }
+        let digest = env.crypto().sha256(&preimage);
+        OutcomeId(Bytes::from_slice(env, &digest.to_array()))
+    }
+
+    /// Raw bytes of the identifier.
+    pub fn as_bytes(&self) -> &Bytes {
+        &self.0
+    }
+
+    /// Length of the identifier in bytes.
+    pub fn len(&self) -> u32 {
+        self.0.len()
+    }
+
+    /// Returns true when the identifier is empty (never true for a derived id).
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+}
 
 #[contractimpl]
 impl PredifiContract {
@@ -448,20 +537,27 @@ impl PredifiContract {
             return Err(PredifiError::MaxOutcomesExceeded);
         }
 
-        // Validate: initial_liquidity must be non-negative if provided
-        assert!(
-            config.initial_liquidity >= 0,
-            "initial_liquidity must be non-negative"
-        );
+        // Issue #275 — bootstrap depth limits.
+        //
+        // A single pure validation rule (shared with the native and optimised
+        // WASM builds) keeps the accepted range identical across every pool
+        // creation entry point and emits a stable, typed error on rejection:
+        // negative / sub-minimum depth -> BootstrapDepthTooLow,
+        // over-maximum depth          -> BootstrapDepthTooHigh.
+        match validate_bootstrap_depth(config.initial_liquidity) {
+            Ok(()) => {}
+            Err(BootstrapError::DepthTooLow) => {
+                return Err(PredifiError::BootstrapDepthTooLow);
+            }
+            Err(BootstrapError::DepthTooHigh) => {
+                return Err(PredifiError::BootstrapDepthTooHigh);
+            }
+        }
 
-        // Validate: initial_liquidity must not exceed maximum limit
-        assert!(
-            config.initial_liquidity <= MAX_INITIAL_LIQUIDITY,
-            "initial_liquidity exceeds maximum allowed value"
-        );
-
-        // Validate: initial liquidity must fit under the contract-level
-        // aggregate stake ceiling so the pool cannot start over-cap.
+        // Defensive aggregate-stake guard. MAX_POOL_BOOTSTRAP_DEPTH is already
+        // below this ceiling, but keeping the check makes a cap breach
+        // distinguishable from a bootstrap-limit breach if either constant is
+        // retuned in a future release.
         if config.initial_liquidity > MAX_AGGREGATE_STAKE_PER_POOL {
             soroban_sdk::panic_with_error!(&env, PredifiError::MaxAggregateStakeExceeded);
         }
@@ -566,6 +662,28 @@ impl PredifiContract {
             .instance()
             .get(&DataKey::PoolIdCtr)
             .unwrap_or(0);
+
+        // Issue #409 — derive stable semantic identifiers for every outcome and
+        // reject duplicates. Identifiers are derived from the canonicalized
+        // label, so two labels that differ only in case or whitespace collide
+        // and are rejected at creation time.
+        if config.outcome_descriptions.len() != options_count {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+        }
+        let mut outcome_ids: Vec<OutcomeId> = Vec::new(&env);
+        for i in 0..options_count {
+            let label = config
+                .outcome_descriptions
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData));
+            let id = OutcomeId::derive(&env, pool_id, &label);
+            for existing in outcome_ids.iter() {
+                if existing == id {
+                    soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+                }
+            }
+            outcome_ids.push_back(id);
+        }
         // Initialize pool data structure
         let pool = Pool {
             start_time: config.start_time,
@@ -591,6 +709,8 @@ impl PredifiContract {
             fee_bps: Self::get_config(&env).fee_bps,
             participants_count: 0,
             resolution_timestamp: None, // Set when pool is resolved
+            voided_timestamp: None,
+            void_reason: soroban_sdk::symbol_short!(""),
         };
 
         Self::validate_pool_invariants(&pool);
@@ -617,6 +737,21 @@ impl PredifiContract {
         let stakes_key = DataKey::OutStakes(pool_id);
         env.storage().persistent().set(&stakes_key, &initial_stakes);
         Self::extend_persistent(&env, &stakes_key);
+
+        // Issue #409 — persist the semantic identifiers alongside the legacy
+        // positional index. Both representations are kept in sync so existing
+        // index-based callers continue to work unchanged.
+        let outcome_ids_key = DataKey::PoolOutcomeIds(pool_id);
+        env.storage()
+            .persistent()
+            .set(&outcome_ids_key, &outcome_ids);
+        Self::extend_persistent(&env, &outcome_ids_key);
+        for i in 0..outcome_ids.len() {
+            let id = outcome_ids.get(i).unwrap();
+            let id_key = DataKey::OutcomeIdIndex(pool_id, id.clone());
+            env.storage().persistent().set(&id_key, &i);
+            Self::extend_persistent(&env, &id_key);
+        }
 
         // Transfer initial liquidity from creator to contract if provided
         if config.initial_liquidity > 0 {
@@ -1556,8 +1691,8 @@ impl PredifiContract {
         Self::extend_persistent(&env, &pool_key);
 
         match pool.state {
-            MarketState::Active | MarketState::Locked | MarketState::Disputed => None,
-            MarketState::Resolved | MarketState::Canceled => {
+            MarketState::Active | MarketState::Disputed => None,
+            MarketState::Resolved | MarketState::Canceled | MarketState::NoContest => {
                 let base = pool.resolution_timestamp.unwrap_or(pool.end_time);
                 Some(base.saturating_add(crate::RETENTION_CLAIM_WINDOW))
             }
@@ -1617,6 +1752,93 @@ impl PredifiContract {
         Self::extend_persistent(&env, &pool_key);
 
         Self::get_outcome_stakes(&env, pool_id, pool.options_count)
+    }
+
+    /// Return the ordered list of semantic outcome identifiers for a pool
+    /// (issue #409).
+    ///
+    /// The returned vector is positionally aligned with the legacy outcome
+    /// index: `ids[i]` is the identifier for outcome index `i`. Returns an
+    /// empty vector for pools that have not been migrated yet.
+    pub fn get_pool_outcome_ids(env: Env, pool_id: u64) -> Vec<OutcomeId> {
+        let key = DataKey::PoolOutcomeIds(pool_id);
+        if let Some(ids) = env.storage().persistent().get::<_, Vec<OutcomeId>>(&key) {
+            Self::extend_persistent(&env, &key);
+            return ids;
+        }
+        Vec::new(&env)
+    }
+
+    /// Look up the semantic identifier for a positional outcome index.
+    ///
+    /// Returns `None` when the pool has not been migrated or the index is out
+    /// of range.
+    pub fn get_outcome_id(env: Env, pool_id: u64, outcome: u32) -> Option<OutcomeId> {
+        let ids = Self::get_pool_outcome_ids(env, pool_id);
+        ids.get(outcome)
+    }
+
+    /// Resolve a semantic identifier back to its legacy positional index.
+    ///
+    /// Returns `None` when the identifier is unknown for the pool.
+    pub fn get_outcome_index_by_id(env: Env, pool_id: u64, outcome_id: OutcomeId) -> Option<u32> {
+        let key = DataKey::OutcomeIdIndex(pool_id, outcome_id);
+        if let Some(idx) = env.storage().persistent().get::<_, u32>(&key) {
+            Self::extend_persistent(&env, &key);
+            return Some(idx);
+        }
+        None
+    }
+
+    /// Idempotent migration/backfill entry point for issue #409.
+    ///
+    /// Assigns semantic identifiers to a pool created before identifiers
+    /// existed. The operation is permissionless and safe to call repeatedly:
+    /// if the pool already has identifiers stored, the existing set is
+    /// returned unchanged. Duplicate identifiers (which can only arise from
+    /// legacy pools with colliding labels) are rejected with
+    /// `PredifiError::InvalidData` so that operators can resolve the
+    /// ambiguity off-chain before retrying.
+    pub fn migrate_pool_outcome_ids(env: Env, pool_id: u64) -> Result<Vec<OutcomeId>, PredifiError> {
+        let pool_key = DataKey::Pool(pool_id);
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let ids_key = DataKey::PoolOutcomeIds(pool_id);
+        if let Some(existing) = env.storage().persistent().get::<_, Vec<OutcomeId>>(&ids_key) {
+            Self::extend_persistent(&env, &ids_key);
+            return Ok(existing);
+        }
+
+        let mut outcome_ids: Vec<OutcomeId> = Vec::new(&env);
+        for i in 0..pool.options_count {
+            let label = pool
+                .outcome_descriptions
+                .get(i)
+                .ok_or(PredifiError::InvalidData)?;
+            let id = OutcomeId::derive(&env, pool_id, &label);
+            for existing in outcome_ids.iter() {
+                if existing == id {
+                    return Err(PredifiError::InvalidData);
+                }
+            }
+            outcome_ids.push_back(id);
+        }
+
+        env.storage().persistent().set(&ids_key, &outcome_ids);
+        Self::extend_persistent(&env, &ids_key);
+        for i in 0..outcome_ids.len() {
+            let id = outcome_ids.get(i).unwrap();
+            let id_key = DataKey::OutcomeIdIndex(pool_id, id);
+            env.storage().persistent().set(&id_key, &i);
+            Self::extend_persistent(&env, &id_key);
+        }
+
+        Ok(outcome_ids)
     }
 
     /// Get a specific outcome's stake (backward compatible).
@@ -1795,6 +2017,377 @@ impl PredifiContract {
         }
     }
 
+    /// Deposit liquidity into a pool and receive LP shares (issue #268).
+    ///
+    /// # LP accounting model
+    ///
+    /// Liquidity providers hold *shares* of the pool's LP ledger. Shares are
+    /// minted at the current share price so that no depositor can dilute or
+    /// be diluted by existing LPs:
+    ///
+    /// ```text
+    /// if total_shares == 0:
+    ///     shares_minted = amount
+    /// else:
+    ///     shares_minted = amount * total_shares / total_assets
+    /// ```
+    ///
+    /// where `total_assets` is the LP-owned asset balance (stake contributed
+    /// by LPs plus accrued fees minus allocated losses). Rounding is
+    /// protocol-favouring: the minted share count is floored, so a depositor
+    /// can never receive more shares than their contribution is worth.
+    ///
+    /// # Conservation invariant
+    ///
+    /// For every LP operation the contract maintains:
+    ///
+    /// ```text
+    /// sum(lp_shares) == total_shares
+    /// total_assets == sum(lp_principal) + accrued_fees - allocated_losses
+    /// ```
+    ///
+    /// and the pool's token balance always covers `total_assets` plus any
+    /// outstanding user stakes. Deposits are rejected if they would break
+    /// these invariants.
+    ///
+    /// # Errors
+    /// - `ContractPaused` – the contract is globally paused.
+    /// - `PoolNotFound` – no pool exists for `pool_id`.
+    /// - `InvalidPoolState` – the pool is `Canceled` (no new liquidity).
+    /// - `InvalidAmount` – `amount <= 0` or the deposit would mint zero shares.
+    // NOTE: The authoritative implementation of deposit_liquidity is below
+    // in the guarded accounting section (issue #271 / #272). This comment
+    // block is retained as documentation but the duplicate function body has
+    // been removed to resolve the name collision.
+
+    /// Accrue protocol fees to the LP ledger (issue #268).
+    ///
+    /// Called by the settlement path after a pool resolves. The fee amount is
+    /// added to `accrued_fees` and to `total_assets`, raising the share price
+    /// for all LPs pro-rata. The fee must already have been reserved from the
+    /// pool's stake; this hook only updates accounting.
+    ///
+    /// # Errors
+    /// - `PoolNotFound` – no pool exists for `pool_id`.
+    /// - `InvalidAmount` – `fee_amount < 0`.
+    pub fn accrue_lp_fees(
+        env: Env,
+        pool_id: u64,
+        fee_amount: i128,
+    ) -> Result<(), PredifiError> {
+        if fee_amount < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if fee_amount == 0 {
+            return Ok(());
+        }
+
+        let pool_key = DataKey::Pool(pool_id);
+        let _pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let ledger_key = DataKey::LpLedger(pool_id);
+        let mut ledger: crate::LpLedger = env
+            .storage()
+            .persistent()
+            .get(&ledger_key)
+            .unwrap_or_else(|| crate::LpLedger::empty(&env));
+
+        ledger.accrued_fees = ledger
+            .accrued_fees
+            .checked_add(fee_amount)
+            .ok_or(PredifiError::InvalidAmount)?;
+        ledger.total_assets = ledger
+            .total_assets
+            .checked_add(fee_amount)
+            .ok_or(PredifiError::InvalidAmount)?;
+
+        Self::assert_lp_conservation(&ledger);
+
+        env.storage().persistent().set(&ledger_key, &ledger);
+        Self::extend_persistent(&env, &ledger_key);
+
+        crate::LpFeesAccruedEvent {
+            pool_id,
+            fee_amount,
+            accrued_fees: ledger.accrued_fees,
+            total_assets: ledger.total_assets,
+        }
+        .publish(&env);
+
+        // Keep deterministic provider claimable amounts in sync with the
+        // newly accrued total (issue #276).
+        Self::allocate_lp_fees(env.clone(), pool_id)?;
+
+        Ok(())
+    }
+
+    /// Allocate a loss to LPs (issue #268).
+    ///
+    /// When a pool resolves with a shortfall (winning payouts exceed the
+    /// non-LP stake), the deficit is socialised across LPs pro-rata by
+    /// reducing `total_assets`. `allocated_losses` records the cumulative
+    /// loss so conservation can be verified:
+    ///
+    /// ```text
+    /// total_assets == lp_principal + accrued_fees - allocated_losses
+    /// ```
+    ///
+    /// The loss is capped at the current `total_assets` so LP balances can
+    /// never go negative.
+    ///
+    /// # Errors
+    /// - `PoolNotFound` – no pool exists for `pool_id`.
+    /// - `InvalidAmount` – `loss_amount < 0`.
+    pub fn allocate_lp_loss(
+        env: Env,
+        pool_id: u64,
+        loss_amount: i128,
+    ) -> Result<i128, PredifiError> {
+        if loss_amount < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let pool_key = DataKey::Pool(pool_id);
+        let _pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let ledger_key = DataKey::LpLedger(pool_id);
+        let mut ledger: crate::LpLedger = env
+            .storage()
+            .persistent()
+            .get(&ledger_key)
+            .unwrap_or_else(|| crate::LpLedger::empty(&env));
+
+        // Cap the loss at the LP-owned assets so balances stay non-negative.
+        let effective_loss = core::cmp::min(loss_amount, ledger.total_assets);
+        if effective_loss == 0 {
+            return Ok(0);
+        }
+
+        ledger.total_assets -= effective_loss;
+        ledger.allocated_losses = ledger
+            .allocated_losses
+            .checked_add(effective_loss)
+            .ok_or(PredifiError::InvalidAmount)?;
+
+        Self::assert_lp_conservation(&ledger);
+
+        env.storage().persistent().set(&ledger_key, &ledger);
+        Self::extend_persistent(&env, &ledger_key);
+
+        crate::LpLossAllocatedEvent {
+            pool_id,
+            loss_amount: effective_loss,
+            allocated_losses: ledger.allocated_losses,
+            total_assets: ledger.total_assets,
+        }
+        .publish(&env);
+
+        Ok(effective_loss)
+    }
+
+    /// Read the LP ledger for a pool (issue #268).
+    pub fn get_lp_ledger(env: Env, pool_id: u64) -> crate::LpLedger {
+        env.storage()
+            .persistent()
+            .get(&DataKey::LpLedger(pool_id))
+            .unwrap_or_else(|| crate::LpLedger::empty(&env))
+    }
+
+    /// Read a provider's LP share balance for a pool (issue #268).
+    pub fn get_lp_shares(env: Env, pool_id: u64, provider: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::LpShares(pool_id, provider))
+            .unwrap_or(0)
+    }
+
+    /// Attribute all accrued LP fees deterministically (issue #276).
+    ///
+    /// Uses the pure largest-remainder allocator so the result depends only on
+    /// each provider's share balance and canonical address ordering — never on
+    /// iteration order.  The full accrued amount is allocated (no rounding
+    /// dust is leaked) and each provider's claimable amount is written to
+    /// storage.  Repeated calls for the same accrued total are idempotent.
+    ///
+    /// Returns the total amount allocated, which always equals the ledger's
+    /// `accrued_fees` when at least one provider holds shares.
+    pub fn allocate_lp_fees(env: Env, pool_id: u64) -> Result<i128, PredifiError> {
+        let pool_key = DataKey::Pool(pool_id);
+        let _pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        let ledger: LpLedger = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LpLedger(pool_id))
+            .unwrap_or_else(|| LpLedger::empty(&env));
+        let total_fees = ledger.accrued_fees;
+        if total_fees <= 0 {
+            return Ok(0);
+        }
+
+        let providers: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LpProviders(pool_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let mut inputs = alloc::vec::Vec::new();
+        for provider in providers.iter() {
+            let shares = Self::load_provider_shares(&env, pool_id, &provider);
+            if shares > 0 {
+                inputs.push(ProviderInput {
+                    key: provider,
+                    shares,
+                });
+            }
+        }
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let allocations = allocate_fees(total_fees, &inputs).map_err(|e| match e {
+            FeeAllocationError::Overflow | FeeAllocationError::NoShares => {
+                PredifiError::InvalidAmount
+            }
+            FeeAllocationError::InvalidAmount => PredifiError::InvalidAmount,
+        })?;
+
+        for allocation in allocations.iter() {
+            let key = DataKey::ProviderFeeClaimable(pool_id, allocation.key.clone());
+            env.storage().persistent().set(&key, &allocation.amount);
+            Self::extend_persistent(&env, &key);
+
+            crate::LpFeeAttributedEvent {
+                pool_id,
+                provider: allocation.key.clone(),
+                attributed_amount: allocation.amount,
+                total_attributed: allocation.amount,
+                provider_shares: Self::load_provider_shares(&env, pool_id, &allocation.key),
+                total_shares: ledger.total_shares,
+            }
+            .publish(&env);
+        }
+
+        let total = total_allocated(&allocations);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AllocatedLpFees(pool_id), &total);
+        Self::extend_persistent(&env, &DataKey::AllocatedLpFees(pool_id));
+        Ok(total)
+    }
+
+    /// Backwards-compatible single-provider attribution (issue #276).
+    ///
+    /// Delegates to the deterministic whole-pool allocation and returns the
+    /// provider's claimable amount from that result.
+    pub fn attribute_lp_fees(
+        env: Env,
+        pool_id: u64,
+        provider: Address,
+    ) -> Result<i128, PredifiError> {
+        Self::allocate_lp_fees(env.clone(), pool_id)?;
+        Ok(Self::get_lp_fee_claimable(env, pool_id, provider))
+    }
+
+    /// Read a provider's deterministically allocated, claimable LP fees (issue #276).
+    pub fn get_lp_fee_claimable(env: Env, pool_id: u64, provider: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ProviderFeeClaimable(pool_id, provider))
+            .unwrap_or(0)
+    }
+
+    /// Total fees allocated in the most recent allocation round (issue #276).
+    pub fn get_allocated_lp_fees(env: Env, pool_id: u64) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllocatedLpFees(pool_id))
+            .unwrap_or(0)
+    }
+
+    /// Legacy attribution value, retained for existing indexers.
+    pub fn get_attributed_lp_fees(env: Env, pool_id: u64, provider: Address) -> i128 {
+        Self::get_lp_fee_claimable(env, pool_id, provider)
+    }
+
+    /// Set the global LP fee share in basis points (issue #276, admin-only).
+    ///
+    /// When non-zero, `liquidity_fee_bps` basis points of the protocol fee
+    /// collected at resolution are set aside for liquidity providers.  This
+    /// value is stored under `DataKey::LiquidityFeeBps` and read by the
+    /// settlement path.  Setting to 0 disables LP fee sharing.
+    ///
+    /// # Errors
+    /// - `Unauthorized` – caller does not hold the Admin role.
+    /// - `InvalidFeeBps` – `liquidity_fee_bps > 10_000`.
+    pub fn set_liquidity_fee_bps(
+        env: Env,
+        admin: Address,
+        liquidity_fee_bps: u32,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_liquidity_fee_bps")?;
+        if liquidity_fee_bps > 10_000 {
+            return Err(PredifiError::InvalidFeeBps);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::LiquidityFeeBps, &liquidity_fee_bps);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Read the current LP fee share in basis points (issue #276).
+    ///
+    /// Returns 0 when no LP fee sharing has been configured.
+    pub fn get_liquidity_fee_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::LiquidityFeeBps)
+            .unwrap_or(0u32)
+    }
+
+    /// Enforce the LP conservation invariant (issue #268).
+    ///
+    /// Panics if the ledger is internally inconsistent. This is the on-chain
+    /// counterpart to the property tests required by the RFC before
+    /// implementation approval.
+    fn assert_lp_conservation(ledger: &crate::LpLedger) {
+        assert!(ledger.total_shares >= 0, "LP invariant: negative total_shares");
+        assert!(ledger.total_assets >= 0, "LP invariant: negative total_assets");
+        assert!(ledger.lp_principal >= 0, "LP invariant: negative lp_principal");
+        assert!(ledger.accrued_fees >= 0, "LP invariant: negative accrued_fees");
+        assert!(
+            ledger.allocated_losses >= 0,
+            "LP invariant: negative allocated_losses"
+        );
+        // total_assets == lp_principal + accrued_fees - allocated_losses
+        let expected = ledger
+            .lp_principal
+            .saturating_add(ledger.accrued_fees)
+            .saturating_sub(ledger.allocated_losses);
+        assert!(
+            ledger.total_assets == expected,
+            "LP invariant: total_assets != lp_principal + accrued_fees - allocated_losses"
+        );
+    }
+
     /// Flag a pool as disputed. Only callable by a Moderator (role 2).
     ///
     /// Transitions the pool state from `Active` to `Disputed`, preventing
@@ -1842,5 +2435,414 @@ impl PredifiContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Liquidity-share accounting (issues #270 / #271 / #272)
+    // -----------------------------------------------------------------------
+    //
+    // Liquidity providers contribute the pool's escrowed token and receive
+    // shares in return. The accounting model is deliberately simple and
+    // provable:
+    //
+    //   * `total_shares` is the sum of all outstanding provider shares.
+    //   * `total_liabilities` is the amount of escrow owed to providers.
+    //   * `total_escrow` is the amount of tokens the contract actually holds
+    //     on behalf of the pool (initial liquidity + deposits - withdrawals).
+    //
+    // Invariants enforced on every accounting transition:
+    //
+    //   INV-L1 (solvency): `total_liabilities <= total_escrow`.
+    //   INV-L2 (conservation): `sum(provider_shares) == total_shares`.
+    //   INV-L3 (rounding): shares minted on deposit round *down* and the
+    //          amount returned on withdrawal rounds *down*, so the pool can
+    //          never owe more than it holds.
+    //
+    // The first deposit (when `total_shares == 0`) mints shares 1:1 with the
+    // deposited amount, establishing the initial share price. Subsequent
+    // deposits mint `amount * total_shares / total_liabilities`.
+
+    /// Maximum number of shares a single `withdraw_liquidity` call may burn.
+    /// Caps per-call execution work so a withdrawal can never iterate over an
+    /// unbounded amount of accounting state.
+    pub const MAX_SHARES_PER_WITHDRAW: i128 = 1_000_000_000_000_000_000;
+
+    /// Guarded liquidity deposit (issue #271).
+    ///
+    /// Transfers `amount` of the pool's accepted token from `provider` into the
+    /// contract and mints liquidity shares in return.
+    ///
+    /// # Authorization
+    /// `provider` must sign the transaction (`require_auth`). Any address may
+    /// provide liquidity — there is no role requirement — but the pool must be
+    /// open for liquidity: `Active`, before `end_time`, and not paused.
+    ///
+    /// # Validation
+    /// - Contract must not be paused.
+    /// - Pool must exist and be `Active` (not Locked/Resolved/Canceled/Disputed).
+    /// - Current ledger time must be within `[start_time, end_time)`.
+    /// - `amount` must be `> 0` and within `[min_stake, max_stake]` bounds
+    ///   (where `max_stake == 0` means "no per-deposit cap").
+    /// - The resulting `total_liabilities` must not exceed the pool's
+    ///   `max_total_stake` cap (when non-zero) nor the contract-level
+    ///   aggregate ceiling.
+    ///
+    /// # Effects
+    /// The token transfer happens *before* any storage mutation. If the
+    /// transfer fails the whole transaction reverts, leaving reserves and
+    /// shares untouched (atomic rollback). On success, reserves and shares are
+    /// updated together and a canonical [`LiquidityDepositedEvent`] is emitted.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`]
+    /// - [`PredifiError::PoolNotFound`]
+    /// - [`PredifiError::InvalidPoolState`]
+    /// - [`PredifiError::InvalidAmount`] for zero/negative or out-of-bounds amounts
+    /// - [`PredifiError::MaxAggregateStakeExceeded`] when a cap would be breached
+    pub fn deposit_liquidity(
+        env: Env,
+        provider: Address,
+        pool_id: u64,
+        amount: i128,
+    ) -> Result<i128, PredifiError> {
+        Self::require_not_paused(&env)?;
+        provider.require_auth();
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        // Lifecycle: only Active pools accept liquidity, and only before the
+        // staking deadline. Disputed/Locked/Resolved/Canceled are rejected.
+        if !Self::is_pool_active(&pool) {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now < pool.start_time || now >= pool.end_time {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        // Zero-value rejection.
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Per-deposit bounds reuse the pool's stake limits: `min_stake` is the
+        // minimum meaningful liquidity unit and `max_stake == 0` means no cap.
+        if amount < pool.min_stake {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if pool.max_stake > 0 && amount > pool.max_stake {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Load current accounting state.
+        let mut acct = Self::load_liquidity_accounting(&env, pool_id);
+
+        // Cap checks: liabilities must stay within the per-pool cap and the
+        // contract-level aggregate ceiling.
+        let new_liabilities = acct
+            .total_liabilities
+            .checked_add(amount)
+            .ok_or(PredifiError::InvalidAmount)?;
+        if pool.max_total_stake > 0 && new_liabilities > pool.max_total_stake {
+            return Err(PredifiError::MaxAggregateStakeExceeded);
+        }
+        if new_liabilities > MAX_AGGREGATE_STAKE_PER_POOL {
+            return Err(PredifiError::MaxAggregateStakeExceeded);
+        }
+
+        // Compute shares to mint *before* any mutation (rounding down).
+        let shares = Self::shares_for_deposit(&env, &acct, amount)?;
+        if shares <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Transfer first: if this fails the transaction reverts and no state
+        // is mutated (atomic rollback on transfer failure).
+        let token_client = token::Client::new(&env, &pool.token);
+        token_client.transfer(&provider, env.current_contract_address(), &amount);
+
+        // Atomically update reserves and shares.
+        acct.total_escrow = acct
+            .total_escrow
+            .checked_add(amount)
+            .ok_or(PredifiError::InvalidAmount)?;
+        acct.total_liabilities = new_liabilities;
+        acct.total_shares = acct
+            .total_shares
+            .checked_add(shares)
+            .ok_or(PredifiError::InvalidAmount)?;
+
+        let provider_shares = Self::load_provider_shares(&env, pool_id, &provider);
+        let new_provider_shares = provider_shares
+            .checked_add(shares)
+            .ok_or(PredifiError::InvalidAmount)?;
+        Self::store_provider_shares(&env, pool_id, &provider, new_provider_shares);
+
+        // Issue #276 — record the provider once so fee allocation can
+        // enumerate participants independently of host iteration order.
+        if provider_shares == 0 {
+            let providers_key = DataKey::LpProviders(pool_id);
+            let mut providers: Vec<Address> = env
+                .storage()
+                .persistent()
+                .get(&providers_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            providers.push_back(provider.clone());
+            env.storage().persistent().set(&providers_key, &providers);
+            Self::extend_persistent(&env, &providers_key);
+        }
+
+        Self::assert_liquidity_solvency(&env, &acct);
+        Self::store_liquidity_accounting(&env, pool_id, &acct);
+
+        // Keep the pool's escrow view in sync with the accounting ledger.
+        pool.total_stake = acct.total_escrow;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+
+        LiquidityDepositedEvent {
+            version: crate::LIQUIDITY_EVENT_VERSION,
+            pool_id,
+            provider,
+            amount,
+            shares_minted: shares,
+            total_shares: acct.total_shares,
+            total_liabilities: acct.total_liabilities,
+            total_escrow: acct.total_escrow,
+        }
+        .publish(&env);
+
+        Ok(shares)
+    }
+
+    /// Bounded liquidity withdrawal with explicit lock rules (issue #272).
+    ///
+    /// Burns `shares` from `provider` and returns the corresponding amount of
+    /// the pool's token.
+    ///
+    /// # Lifecycle conditions
+    /// Withdrawals are permitted only while the pool is `Active` and before
+    /// `end_time`. Once staking closes (or the pool is Locked/Disputed/
+    /// Resolved/Canceled) provider capital is locked until settlement so that
+    /// resolution and payouts observe a stable escrow balance.
+    ///
+    /// # Bounds
+    /// - `shares` must be `> 0` and `<= MAX_SHARES_PER_WITHDRAW` (per-call work cap).
+    /// - `shares` must not exceed the provider's current share balance.
+    ///
+    /// # Effects
+    /// The exact payout is computed *before* any state mutation. Shares are
+    /// burned, reserves reduced, and only then is the token transferred. The
+    /// solvency invariant is re-asserted on every path.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`]
+    /// - [`PredifiError::PoolNotFound`]
+    /// - [`PredifiError::InvalidPoolState`]
+    /// - [`PredifiError::InvalidAmount`] for zero/negative/oversized shares
+    /// - [`PredifiError::InsufficientBalance`] when the provider lacks shares
+    pub fn withdraw_liquidity(
+        env: Env,
+        provider: Address,
+        pool_id: u64,
+        shares: i128,
+    ) -> Result<i128, PredifiError> {
+        Self::require_not_paused(&env)?;
+        provider.require_auth();
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        // Lifecycle lock: withdrawals only while Active and before end_time.
+        if !Self::is_pool_active(&pool) {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now < pool.start_time || now >= pool.end_time {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        // Zero-value rejection and per-call work cap.
+        if shares <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if shares > Self::MAX_SHARES_PER_WITHDRAW {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let mut acct = Self::load_liquidity_accounting(&env, pool_id);
+
+        let provider_shares = Self::load_provider_shares(&env, pool_id, &provider);
+        if shares > provider_shares {
+            return Err(PredifiError::InsufficientBalance);
+        }
+
+        // Compute the exact payout before mutating any state (rounding down).
+        let payout = Self::amount_for_withdraw(&env, &acct, shares)?;
+        if payout <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if payout > acct.total_escrow {
+            // Defensive: rounding must never let a withdrawal exceed escrow.
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Burn shares and reduce reserves atomically.
+        acct.total_shares = acct
+            .total_shares
+            .checked_sub(shares)
+            .ok_or(PredifiError::InvalidAmount)?;
+        acct.total_liabilities = acct
+            .total_liabilities
+            .checked_sub(payout)
+            .ok_or(PredifiError::InvalidAmount)?;
+        acct.total_escrow = acct
+            .total_escrow
+            .checked_sub(payout)
+            .ok_or(PredifiError::InvalidAmount)?;
+
+        let new_provider_shares = provider_shares - shares;
+        Self::store_provider_shares(&env, pool_id, &provider, new_provider_shares);
+
+        Self::assert_liquidity_solvency(&env, &acct);
+        Self::store_liquidity_accounting(&env, pool_id, &acct);
+
+        pool.total_stake = acct.total_escrow;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+
+        // Transfer after state is consistent; a failure reverts everything.
+        let token_client = token::Client::new(&env, &pool.token);
+        token_client.transfer(&env.current_contract_address(), &provider, &payout);
+
+        LiquidityWithdrawnEvent {
+            version: crate::LIQUIDITY_EVENT_VERSION,
+            pool_id,
+            provider,
+            amount: payout,
+            shares_burned: shares,
+            total_shares: acct.total_shares,
+            total_liabilities: acct.total_liabilities,
+            total_escrow: acct.total_escrow,
+        }
+        .publish(&env);
+
+        Ok(payout)
+    }
+
+    /// Read-only view of a provider's liquidity share balance.
+    pub fn get_liquidity_shares(env: Env, pool_id: u64, provider: Address) -> i128 {
+        Self::load_provider_shares(&env, pool_id, &provider)
+    }
+
+    /// Read-only view of the pool's aggregate liquidity accounting.
+    pub fn get_liquidity_accounting(env: Env, pool_id: u64) -> LiquidityAccounting {
+        Self::load_liquidity_accounting(&env, pool_id)
+    }
+
+    // --- internal liquidity accounting helpers -----------------------------
+
+    /// Load the pool's aggregate liquidity accounting, defaulting to the
+    /// pool's seeded initial liquidity when no deposits have occurred yet.
+    fn load_liquidity_accounting(env: &Env, pool_id: u64) -> LiquidityAccounting {
+        let key = DataKey::LiquidityAccounting(pool_id);
+        if let Some(acct) = env.storage().persistent().get::<_, LiquidityAccounting>(&key) {
+            Self::extend_persistent(env, &key);
+            return acct;
+        }
+
+        // Bootstrap from the pool's initial liquidity: the creator's seed is
+        // treated as the first provider's contribution, minted 1:1.
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .expect("Pool not found");
+        let seed = pool.initial_liquidity.max(0);
+        LiquidityAccounting {
+            total_shares: seed,
+            total_liabilities: seed,
+            total_escrow: seed,
+        }
+    }
+
+    fn store_liquidity_accounting(env: &Env, pool_id: u64, acct: &LiquidityAccounting) {
+        let key = DataKey::LiquidityAccounting(pool_id);
+        env.storage().persistent().set(&key, acct);
+        Self::extend_persistent(env, &key);
+    }
+
+    fn load_provider_shares(env: &Env, pool_id: u64, provider: &Address) -> i128 {
+        let key = DataKey::LiquidityShares(pool_id, provider.clone());
+        let shares = env.storage().persistent().get::<_, i128>(&key).unwrap_or(0);
+        if shares > 0 {
+            Self::extend_persistent(env, &key);
+        }
+        shares
+    }
+
+    fn store_provider_shares(env: &Env, pool_id: u64, provider: &Address, shares: i128) {
+        let key = DataKey::LiquidityShares(pool_id, provider.clone());
+        if shares > 0 {
+            env.storage().persistent().set(&key, &shares);
+            Self::extend_persistent(env, &key);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+    }
+
+    /// Shares minted for a deposit. First deposit mints 1:1; later deposits
+    /// mint `amount * total_shares / total_liabilities`, rounding down.
+    fn shares_for_deposit(
+        env: &Env,
+        acct: &LiquidityAccounting,
+        amount: i128,
+    ) -> Result<i128, PredifiError> {
+        if acct.total_shares == 0 || acct.total_liabilities == 0 {
+            return Ok(amount);
+        }
+        let numerator = amount
+            .checked_mul(acct.total_shares)
+            .ok_or(PredifiError::InvalidAmount)?;
+        let _ = env;
+        Ok(numerator / acct.total_liabilities)
+    }
+
+    /// Amount returned for burning `shares`, rounding down.
+    fn amount_for_withdraw(
+        env: &Env,
+        acct: &LiquidityAccounting,
+        shares: i128,
+    ) -> Result<i128, PredifiError> {
+        if acct.total_shares == 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        let numerator = shares
+            .checked_mul(acct.total_liabilities)
+            .ok_or(PredifiError::InvalidAmount)?;
+        let _ = env;
+        Ok(numerator / acct.total_shares)
+    }
+
+    /// Assert the core solvency invariant: liabilities never exceed escrow.
+    fn assert_liquidity_solvency(env: &Env, acct: &LiquidityAccounting) {
+        if acct.total_liabilities > acct.total_escrow
+            || acct.total_shares < 0
+            || acct.total_liabilities < 0
+            || acct.total_escrow < 0
+        {
+            soroban_sdk::panic_with_error!(env, PredifiError::InvalidAmount);
+        }
     }
 }

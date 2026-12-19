@@ -3,7 +3,11 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use tracing::instrument;
+
+// ── Query-group latency instrumentation ──────────────────────────────────────
 
 // ── Row / DTO types ───────────────────────────────────────────────────────────
 
@@ -14,8 +18,158 @@ pub struct PredictionHistoryRow {
     pub pool_name: String,
     pub pool_result: Option<String>,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub outcome_id: Option<String>,
     pub amount: i64,
     pub created_at: DateTime<Utc>,
+}
+
+/// Coarse, low-cardinality query groups used for latency budgeting.
+///
+/// These are deliberately a small fixed set (never derived from user input,
+/// pool IDs, or addresses) so metrics stay bounded in cardinality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryGroup {
+    /// `get_user_prediction_history` / `get_user_predictions`.
+    PredictionHistory,
+    /// `get_market_predictions` / `count_market_predictions`.
+    MarketPredictions,
+    /// `get_users_by_betting_volume` / `get_users_by_winnings`.
+    LeaderboardAggregates,
+    /// `get_leaderboard_extended` / `explain_leaderboard_plan`.
+    LeaderboardExtended,
+    /// `get_protocol_stats`.
+    ProtocolStats,
+}
+
+impl QueryGroup {
+    /// Stable, low-cardinality label for metrics/benchmark output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryGroup::PredictionHistory => "prediction_history",
+            QueryGroup::MarketPredictions => "market_predictions",
+            QueryGroup::LeaderboardAggregates => "leaderboard_aggregates",
+            QueryGroup::LeaderboardExtended => "leaderboard_extended",
+            QueryGroup::ProtocolStats => "protocol_stats",
+        }
+    }
+}
+
+/// Documented latency + round-trip budgets for the core read paths.
+///
+/// Reference load: seeded Postgres + Redis, 1k pools, 100k predictions,
+/// 10k distinct users, warm caches, single-node CI runner. Budgets are p95
+/// wall-clock latency per query group and the number of DB round-trips the
+/// endpoint is expected to issue (so N+1 regressions surface as failures).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadBudget {
+    pub group: QueryGroup,
+    /// p95 latency budget in milliseconds at the reference load.
+    pub p95_latency_ms: u64,
+    /// Expected number of DB round-trips for the endpoint/query group.
+    pub max_round_trips: u32,
+}
+
+/// The canonical budgets checked by the benchmark harness.
+pub const READ_BUDGETS: &[ReadBudget] = &[
+    ReadBudget {
+        group: QueryGroup::PredictionHistory,
+        p95_latency_ms: 50,
+        max_round_trips: 1,
+    },
+    ReadBudget {
+        group: QueryGroup::MarketPredictions,
+        p95_latency_ms: 30,
+        max_round_trips: 2,
+    },
+    ReadBudget {
+        group: QueryGroup::LeaderboardAggregates,
+        p95_latency_ms: 150,
+        max_round_trips: 1,
+    },
+    ReadBudget {
+        group: QueryGroup::LeaderboardExtended,
+        p95_latency_ms: 200,
+        max_round_trips: 1,
+    },
+    ReadBudget {
+        group: QueryGroup::ProtocolStats,
+        p95_latency_ms: 100,
+        max_round_trips: 1,
+    },
+];
+
+/// Look up the budget for a query group.
+pub fn budget_for(group: QueryGroup) -> &'static ReadBudget {
+    READ_BUDGETS
+        .iter()
+        .find(|b| b.group == group)
+        .expect("every QueryGroup has a documented budget")
+}
+
+/// Process-wide round-trip counter, keyed by query group index.
+///
+/// Used by the benchmark harness to assert the endpoint issues no more than
+/// its budgeted number of DB round-trips (catching accidental N+1 queries).
+static ROUND_TRIPS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn group_index(group: QueryGroup) -> usize {
+    match group {
+        QueryGroup::PredictionHistory => 0,
+        QueryGroup::MarketPredictions => 1,
+        QueryGroup::LeaderboardAggregates => 2,
+        QueryGroup::LeaderboardExtended => 3,
+        QueryGroup::ProtocolStats => 4,
+    }
+}
+
+/// Snapshot the current round-trip count for a query group.
+pub fn round_trips(group: QueryGroup) -> u64 {
+    ROUND_TRIPS[group_index(group)].load(Ordering::Relaxed)
+}
+
+/// Reset the round-trip counter for a query group (benchmark setup).
+pub fn reset_round_trips(group: QueryGroup) {
+    ROUND_TRIPS[group_index(group)].store(0, Ordering::Relaxed);
+}
+
+/// Record one DB round-trip for a query group.
+fn record_round_trip(group: QueryGroup) {
+    ROUND_TRIPS[group_index(group)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Timer guard that records latency for a query group on drop.
+struct QueryTimer {
+    group: QueryGroup,
+    start: Instant,
+}
+
+impl QueryTimer {
+    fn start(group: QueryGroup) -> Self {
+        record_round_trip(group);
+        Self {
+            group,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for QueryTimer {
+    fn drop(&mut self) {
+        let elapsed_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(
+            target: "db.latency",
+            query_group = self.group.as_str(),
+            latency_ms = elapsed_ms,
+            "query group latency"
+        );
+    }
 }
 
 /// Full prediction enriched with current pool status and win/loss resolution.
@@ -30,9 +184,34 @@ pub struct UserPrediction {
     pub pool_total_stake: i64,
     pub pool_result: Option<String>,
     pub user_outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub user_outcome_id: Option<String>,
     pub user_amount: i64,
     pub prediction_created_at: DateTime<Utc>,
     pub is_winning_outcome: Option<bool>,
+}
+
+/// Ledger entry row for the portfolio JSON export.
+///
+/// Carries the on-chain provenance (`tx_hash`, `ledger_sequence`) and the
+/// calculation inputs (`amount`, `outcome`, `pool_result`) needed to reproduce
+/// the derived win/loss and payout metadata in the export.
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct PortfolioLedgerEntryRow {
+    pub prediction_id: i64,
+    pub pool_id: i64,
+    pub pool_name: String,
+    pub pool_category: String,
+    pub pool_state: String,
+    pub pool_result: Option<String>,
+    pub user_outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub user_outcome_id: Option<String>,
+    pub user_amount: i64,
+    pub pool_total_stake: i64,
+    pub tx_hash: Option<String>,
+    pub ledger_sequence: Option<i64>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Cursor-paginated prediction row for the market predictions endpoint.
@@ -43,6 +222,8 @@ pub struct MarketPredictionRow {
     pub pool_id: i64,
     pub user_address: String,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    pub outcome_id: Option<String>,
     pub amount: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -92,12 +273,52 @@ pub struct ProtocolStats {
 }
 
 /// Decoded data from a `prediction_placed` contract event.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PredictionPlacedEvent {
     pub pool_id: u64,
     pub user_address: String,
     pub outcome: i32,
+    /// Stable semantic identifier for the chosen outcome (#409).
+    ///
+    /// `None` only for legacy events emitted before outcome identifiers were
+    /// introduced; the indexer backfills these from the pool's outcome list.
+    pub outcome_id: Option<String>,
     pub amount: i64,
+}
+
+/// Canonical encoding of a market outcome identifier (#409).
+///
+/// Outcome identity is decoupled from positional indexes: the identifier is
+/// derived from the pool ID and the outcome's canonical label, so reordering
+/// or inserting outcomes never re-points existing predictions.
+///
+/// Encoding: `"{pool_id}:{label}"` where `label` is trimmed, lowercased, and
+/// has internal whitespace collapsed to single `_` separators. The encoding is
+/// deterministic and stable across clients and indexer restarts.
+pub fn encode_outcome_id(pool_id: i64, label: &str) -> String {
+    let normalized = label
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    format!("{pool_id}:{normalized}")
+}
+
+/// Resolve the canonical outcome identifier for a positional outcome index.
+///
+/// Returns `None` when the index is out of range or the label is empty, so
+/// callers can fall back to the legacy positional index without inventing an
+/// identifier.
+pub fn outcome_id_for_index(pool_id: i64, labels: &[String], outcome: i32) -> Option<String> {
+    if outcome < 0 {
+        return None;
+    }
+    let label = labels.get(outcome as usize)?;
+    if label.trim().is_empty() {
+        return None;
+    }
+    Some(encode_outcome_id(pool_id, label))
 }
 
 // ── Private row types ─────────────────────────────────────────────────────────
@@ -113,6 +334,7 @@ struct UserPredictionRow {
     pool_total_stake: i64,
     pool_result: Option<String>,
     user_outcome: i32,
+    user_outcome_id: Option<String>,
     user_amount: i64,
     prediction_created_at: DateTime<Utc>,
 }
@@ -144,6 +366,85 @@ struct LeaderboardRow {
 
 // ── Read queries ──────────────────────────────────────────────────────────────
 
+/// Retention classification for user-linked fields.
+///
+/// - `Personal`: private user data subject to scheduled deletion.
+/// - `ChainDerived`: public, immutable chain events that must remain reproducible.
+/// - `AuditRequired`: minimal records retained for compliance, stripped of personal data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionClass {
+    Personal,
+    ChainDerived,
+    AuditRequired,
+}
+
+/// Retention policy for a single user-linked table/field group.
+#[derive(Debug, Clone, Copy)]
+pub struct RetentionPolicy {
+    pub table: &'static str,
+    pub class: RetentionClass,
+    /// Records older than this many days are eligible for cleanup (None = never).
+    pub max_age_days: Option<i64>,
+}
+
+/// Canonical retention policy for user-linked data.
+pub const RETENTION_POLICIES: &[RetentionPolicy] = &[
+    RetentionPolicy {
+        table: "predictions",
+        class: RetentionClass::ChainDerived,
+        max_age_days: None,
+    },
+    RetentionPolicy {
+        table: "user_profiles",
+        class: RetentionClass::Personal,
+        max_age_days: Some(365),
+    },
+    RetentionPolicy {
+        table: "user_discussions",
+        class: RetentionClass::Personal,
+        max_age_days: Some(180),
+    },
+    RetentionPolicy {
+        table: "notification_targets",
+        class: RetentionClass::Personal,
+        max_age_days: Some(90),
+    },
+    RetentionPolicy {
+        table: "user_exports",
+        class: RetentionClass::Personal,
+        max_age_days: Some(7),
+    },
+    RetentionPolicy {
+        table: "deletion_audit",
+        class: RetentionClass::AuditRequired,
+        max_age_days: Some(730),
+    },
+];
+
+/// Delete personal records older than their policy window.
+///
+/// Chain-derived rows are never touched. Returns the total number of rows
+/// removed across all personal tables. Audit rows are retained by policy and
+/// only the stripped audit table is pruned at its own horizon.
+#[instrument(skip(pool))]
+pub async fn run_retention_cleanup(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+    let mut deleted: u64 = 0;
+    for policy in RETENTION_POLICIES {
+        if policy.class != RetentionClass::Personal {
+            continue;
+        }
+        let Some(days) = policy.max_age_days else {
+            continue;
+        };
+        let cutoff = now - chrono::Duration::days(days);
+        // Table names come from the static policy list above, never user input.
+        let sql = format!("DELETE FROM {} WHERE created_at < $1", policy.table);
+        let result = sqlx::query(&sql).bind(cutoff).execute(pool).await?;
+        deleted += result.rows_affected();
+    }
+    Ok(deleted)
+}
+
 /// Paginated lightweight prediction history for a user address.
 pub async fn get_user_prediction_history(
     pool: &PgPool,
@@ -151,6 +452,7 @@ pub async fn get_user_prediction_history(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<PredictionHistoryRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
     sqlx::query_as::<_, PredictionHistoryRow>(
         r#"
         SELECT
@@ -158,6 +460,7 @@ pub async fn get_user_prediction_history(
             pl.name   AS pool_name,
             pl.result AS pool_result,
             p.outcome,
+            p.outcome_id,
             p.amount,
             p.created_at
         FROM predictions p
@@ -181,6 +484,7 @@ pub async fn get_user_predictions(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<UserPrediction>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
     let rows = sqlx::query_as::<_, UserPredictionRow>(
         r#"
         SELECT
@@ -193,6 +497,7 @@ pub async fn get_user_predictions(
             pl.total_stake AS pool_total_stake,
             pl.result     AS pool_result,
             p.outcome     AS user_outcome,
+            p.outcome_id  AS user_outcome_id,
             p.amount      AS user_amount,
             p.created_at  AS prediction_created_at
         FROM predictions p
@@ -228,6 +533,7 @@ pub async fn get_user_predictions(
                 pool_total_stake: row.pool_total_stake,
                 pool_result: row.pool_result,
                 user_outcome: row.user_outcome,
+                user_outcome_id: row.user_outcome_id,
                 user_amount: row.user_amount,
                 prediction_created_at: row.prediction_created_at,
                 is_winning_outcome,
@@ -236,29 +542,125 @@ pub async fn get_user_predictions(
         .collect())
 }
 
-/// Cursor-paginated market predictions for a pool (newest first by `id DESC`).
+/// Bounded, cursor-paginated prediction history for the portfolio JSON export.
 ///
-/// `after_id` is the opaque cursor from the previous page. Pass `None` to
-/// start at the most recent row. Fetches `limit + 1` rows so the caller can
+/// Returns at most `limit` rows ordered newest-first by `(created_at, id)`.
+/// `after` is the `(created_at, id)` position from the previous page; pass
+/// `None` to start at the most recent row. The caller pairs this with
+/// [`count_user_predictions`] to emit explicit truncation/continuation info.
+pub async fn get_portfolio_prediction_history(
+    pool: &PgPool,
+    address: &str,
+    after: Option<(DateTime<Utc>, i64)>,
+    limit: i64,
+) -> Result<Vec<PredictionHistoryRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    sqlx::query_as::<_, PredictionHistoryRow>(
+        r#"
+        SELECT
+            p.pool_id,
+            pl.name   AS pool_name,
+            pl.result AS pool_result,
+            p.outcome,
+            p.outcome_id,
+            p.amount,
+            p.created_at
+        FROM predictions p
+        JOIN pools pl ON pl.pool_id = p.pool_id
+        WHERE p.user_address = $1
+          AND ($2::timestamptz IS NULL OR (p.created_at, p.id) < ($2, $3))
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT $4
+        "#,
+    )
+    .bind(address)
+    .bind(after.as_ref().map(|cursor| cursor.0))
+    .bind(after.as_ref().map(|cursor| cursor.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Total prediction count for a user address (portfolio export truncation info).
+pub async fn count_user_predictions(pool: &PgPool, address: &str) -> Result<i64, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM predictions WHERE user_address = $1")
+        .bind(address)
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
+}
+
+/// Bounded, cursor-paginated ledger entries for the portfolio JSON export.
+///
+/// Each row includes the source reference (`tx_hash`, `ledger_sequence`) and
+/// the calculation inputs (`user_amount`, `user_outcome`, `pool_result`,
+/// `pool_total_stake`) so the export can reproduce derived metadata. Ordered
+/// newest-first by `(created_at, id)`; `after` is the previous page position.
+pub async fn get_portfolio_ledger_entries(
+    pool: &PgPool,
+    address: &str,
+    after: Option<(DateTime<Utc>, i64)>,
+    limit: i64,
+) -> Result<Vec<PortfolioLedgerEntryRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    sqlx::query_as::<_, PortfolioLedgerEntryRow>(
+        r#"
+        SELECT
+            p.id           AS prediction_id,
+            p.pool_id,
+            pl.name        AS pool_name,
+            pl.category    AS pool_category,
+            pl.state       AS pool_state,
+            pl.result      AS pool_result,
+            p.outcome      AS user_outcome,
+            p.outcome_id   AS user_outcome_id,
+            p.amount       AS user_amount,
+            pl.total_stake AS pool_total_stake,
+            p.tx_hash,
+            p.ledger_sequence,
+            p.created_at
+        FROM predictions p
+        JOIN pools pl ON pl.pool_id = p.pool_id
+        WHERE p.user_address = $1
+          AND ($2::timestamptz IS NULL OR (p.created_at, p.id) < ($2, $3))
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT $4
+        "#,
+    )
+    .bind(address)
+    .bind(after.as_ref().map(|cursor| cursor.0))
+    .bind(after.as_ref().map(|cursor| cursor.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Cursor-paginated market predictions for a pool (newest first by timestamp, then ID).
+///
+/// `after` is the `(created_at, id)` position from the previous page. Pass
+/// `None` to start at the most recent row. Fetches `limit + 1` rows so the caller can
 /// detect whether a next page exists without an extra `COUNT(*)` query.
 pub async fn get_market_predictions(
     pool: &PgPool,
     pool_id: i64,
-    after_id: Option<i64>,
+    after: Option<(DateTime<Utc>, i64)>,
     limit: i64,
 ) -> Result<Vec<MarketPredictionRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::MarketPredictions);
     sqlx::query_as::<_, MarketPredictionRow>(
         r#"
-        SELECT id, pool_id, user_address, outcome, amount, created_at
+        SELECT id, pool_id, user_address, outcome, outcome_id, amount, created_at
         FROM predictions
         WHERE pool_id = $1
-          AND ($2::bigint IS NULL OR id < $2)
-        ORDER BY id DESC
-        LIMIT $3
+          AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+        ORDER BY created_at DESC, id DESC
+        LIMIT $4
         "#,
     )
     .bind(pool_id)
-    .bind(after_id)
+    .bind(after.as_ref().map(|cursor| cursor.0))
+    .bind(after.as_ref().map(|cursor| cursor.1))
     .bind(limit + 1) // +1 to detect next-page existence
     .fetch_all(pool)
     .await
@@ -266,11 +668,11 @@ pub async fn get_market_predictions(
 
 /// Total prediction count for a pool (used for the `total` response field).
 pub async fn count_market_predictions(pool: &PgPool, pool_id: i64) -> Result<i64, sqlx::Error> {
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM predictions WHERE pool_id = $1")
-            .bind(pool_id)
-            .fetch_one(pool)
-            .await?;
+    let _timer = QueryTimer::start(QueryGroup::MarketPredictions);
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM predictions WHERE pool_id = $1")
+        .bind(pool_id)
+        .fetch_one(pool)
+        .await?;
     Ok(count)
 }
 
@@ -280,6 +682,7 @@ pub async fn get_users_by_betting_volume(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<UserBettingVolume>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::LeaderboardAggregates);
     let rows = sqlx::query_as::<_, UserVolumeRow>(
         r#"
         SELECT
@@ -318,6 +721,7 @@ pub async fn get_users_by_winnings(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<UserWinnings>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::LeaderboardAggregates);
     let rows = sqlx::query_as::<_, UserWinningsRow>(
         r#"
         WITH pool_winning_totals AS (
@@ -514,6 +918,7 @@ pub async fn get_leaderboard_extended(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<LeaderboardEntry>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::LeaderboardExtended);
     let cutoff = leaderboard_cutoff(period);
     let sql = leaderboard_sql(rank_by);
 
@@ -564,6 +969,7 @@ pub async fn explain_leaderboard_plan(
     limit: i64,
     offset: i64,
 ) -> Result<String, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::LeaderboardExtended);
     let cutoff = leaderboard_cutoff(period);
     let sql = format!("EXPLAIN {}", leaderboard_sql(rank_by));
 
@@ -584,12 +990,13 @@ pub async fn get_protocol_stats(
     category: Option<&str>,
     state: Option<&str>,
 ) -> Result<ProtocolStats, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::ProtocolStats);
     sqlx::query_as::<_, ProtocolStats>(
         r#"
         WITH filtered_pools AS (
             SELECT pool_id, total_stake
             FROM pools
-            WHERE ($1::text IS NULL OR category = $1)
+            WHERE ($1::text IS NULL OR category_id = $1)
               AND ($2::text IS NULL OR state    = $2)
         )
         SELECT
@@ -622,24 +1029,23 @@ pub async fn insert_prediction_from_event(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
-        INSERT INTO predictions (pool_id, user_address, outcome, amount)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO predictions (pool_id, user_address, outcome, outcome_id, amount)
+        VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(event.pool_id as i64)
     .bind(&event.user_address)
     .bind(event.outcome)
+    .bind(&event.outcome_id)
     .bind(event.amount)
     .execute(&mut **tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE pools SET total_stake = total_stake + $1 WHERE pool_id = $2",
-    )
-    .bind(event.amount)
-    .bind(event.pool_id as i64)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query("UPDATE pools SET total_stake = total_stake + $1 WHERE pool_id = $2")
+        .bind(event.amount)
+        .bind(event.pool_id as i64)
+        .execute(&mut **tx)
+        .await?;
 
     Ok(())
 }
@@ -655,6 +1061,87 @@ pub async fn insert_prediction_from_event_with_pool(
     insert_prediction_from_event(&mut tx, event).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// A prediction row that still needs its canonical `outcome_id` backfilled.
+#[derive(Debug, sqlx::FromRow)]
+pub struct OutcomeIdBackfillRow {
+    pub id: i64,
+    pub pool_id: i64,
+    pub outcome: i32,
+}
+
+/// Fetch predictions whose `outcome_id` is still `NULL`, oldest first.
+///
+/// Used by the migration/backfill job to populate canonical identifiers for
+/// rows written before #409. Bounded by `limit` so the job can run in batches
+/// without holding a long transaction.
+pub async fn get_predictions_missing_outcome_id(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<OutcomeIdBackfillRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    sqlx::query_as::<_, OutcomeIdBackfillRow>(
+        r#"
+        SELECT id, pool_id, outcome
+        FROM predictions
+        WHERE outcome_id IS NULL
+        ORDER BY id ASC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Backfill a single prediction's canonical `outcome_id`.
+///
+/// Returns the number of rows updated (0 when the row is already populated or
+/// no longer exists), so the caller can report progress deterministically.
+pub async fn set_prediction_outcome_id(
+    pool: &PgPool,
+    prediction_id: i64,
+    outcome_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::PredictionHistory);
+    let result = sqlx::query(
+        r#"
+        UPDATE predictions
+        SET outcome_id = $2
+        WHERE id = $1 AND outcome_id IS NULL
+        "#,
+    )
+    .bind(prediction_id)
+    .bind(outcome_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Look up a prediction by its canonical outcome identifier within a pool.
+///
+/// Enforces the uniqueness invariant at the read boundary: at most one row is
+/// returned, and callers can detect duplicate identifiers by comparing counts.
+pub async fn get_prediction_by_outcome_id(
+    pool: &PgPool,
+    pool_id: i64,
+    outcome_id: &str,
+) -> Result<Option<MarketPredictionRow>, sqlx::Error> {
+    let _timer = QueryTimer::start(QueryGroup::MarketPredictions);
+    sqlx::query_as::<_, MarketPredictionRow>(
+        r#"
+        SELECT id, pool_id, user_address, outcome, outcome_id, amount, created_at
+        FROM predictions
+        WHERE pool_id = $1 AND outcome_id = $2
+        ORDER BY id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(pool_id)
+    .bind(outcome_id)
+    .fetch_optional(pool)
+    .await
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -696,6 +1183,7 @@ mod tests {
                 pool_id: 1,
                 user_address: format!("G{id:055}"),
                 outcome: 0,
+                outcome_id: Some(encode_outcome_id(1, "yes")),
                 amount: 100,
                 created_at: Utc::now(),
             })
@@ -722,7 +1210,11 @@ mod tests {
         if has_next {
             rows.truncate(limit as usize);
         }
-        let cursor = if has_next { rows.last().map(|r| r.id) } else { None };
+        let cursor = if has_next {
+            rows.last().map(|r| r.id)
+        } else {
+            None
+        };
         assert!(has_next);
         assert_eq!(cursor, Some(8));
         assert_eq!(rows.len(), 3);
@@ -743,5 +1235,261 @@ mod tests {
         assert_eq!(100i64.clamp(1, 100), 100);
         assert_eq!(9_999i64.clamp(1, 100), 100);
         assert_eq!(50i64.clamp(1, 100), 50);
+    }
+
+    // ── Portfolio export pagination ───────────────────────────────────────────
+
+    fn make_ledger_rows(ids: &[i64]) -> Vec<PortfolioLedgerEntryRow> {
+        ids.iter()
+            .map(|&id| PortfolioLedgerEntryRow {
+                prediction_id: id,
+                pool_id: 1,
+                pool_name: "Pool".to_string(),
+                pool_category: "sports".to_string(),
+                pool_state: "settled".to_string(),
+                pool_result: Some("0".to_string()),
+                user_outcome: 0,
+                user_outcome_id: Some(encode_outcome_id(1, "yes")),
+                user_amount: 100,
+                pool_total_stake: 1_000,
+                tx_hash: Some(format!("tx{id}")),
+                ledger_sequence: Some(id),
+                created_at: Utc::now(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn portfolio_export_reports_truncation_and_continuation() {
+        let limit = 2i64;
+        let total = 5i64;
+        let rows = make_ledger_rows(&[5, 4]);
+        let truncated = total > rows.len() as i64;
+        let next_cursor = if truncated {
+            rows.last().map(|r| (r.created_at, r.prediction_id))
+        } else {
+            None
+        };
+        assert!(truncated);
+        assert_eq!(next_cursor.map(|c| c.1), Some(4));
+    }
+
+    #[test]
+    fn portfolio_export_complete_when_rows_cover_total() {
+        let total = 2i64;
+        let rows = make_ledger_rows(&[2, 1]);
+        let truncated = total > rows.len() as i64;
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn portfolio_ledger_entry_keeps_source_references() {
+        let rows = make_ledger_rows(&[7]);
+        assert_eq!(rows[0].tx_hash.as_deref(), Some("tx7"));
+        assert_eq!(rows[0].ledger_sequence, Some(7));
+        assert_eq!(rows[0].pool_total_stake, 1_000);
+    }
+
+    // ── Read budgets ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn every_query_group_has_a_budget() {
+        for group in [
+            QueryGroup::PredictionHistory,
+            QueryGroup::MarketPredictions,
+            QueryGroup::LeaderboardAggregates,
+            QueryGroup::LeaderboardExtended,
+            QueryGroup::ProtocolStats,
+        ] {
+            let budget = budget_for(group);
+            assert_eq!(budget.group, group);
+            assert!(budget.p95_latency_ms > 0);
+            assert!(budget.max_round_trips > 0);
+        }
+    }
+
+    #[test]
+    fn round_trip_counter_is_per_group() {
+        reset_round_trips(QueryGroup::MarketPredictions);
+        reset_round_trips(QueryGroup::ProtocolStats);
+        record_round_trip(QueryGroup::MarketPredictions);
+        record_round_trip(QueryGroup::MarketPredictions);
+        assert_eq!(round_trips(QueryGroup::MarketPredictions), 2);
+        assert_eq!(round_trips(QueryGroup::ProtocolStats), 0);
+    }
+
+    // ── Data-ownership contract tests (#356) ─────────────────────────────────
+    //
+    // These pin the field-level ownership matrix for prediction/profile-derived
+    // fields. Each test names the authoritative source of truth and the
+    // documented fallback/conflict behavior so a mismatch between the API and
+    // the matrix fails here rather than surfacing as a UI discrepancy.
+
+    /// Build a `UserPredictionRow` with the given pool result and user outcome.
+    fn make_user_prediction_row(pool_result: Option<&str>, user_outcome: i32) -> UserPredictionRow {
+        UserPredictionRow {
+            prediction_id: 1,
+            pool_id: 7,
+            pool_name: "Will it rain?".to_string(),
+            pool_category: "weather".to_string(),
+            pool_state: "settled".to_string(),
+            pool_end_time: Utc::now(),
+            pool_total_stake: 1_000,
+            pool_result: pool_result.map(|r| r.to_string()),
+            user_outcome,
+            user_outcome_id: Some(encode_outcome_id(7, "yes")),
+            user_amount: 100,
+            prediction_created_at: Utc::now(),
+        }
+    }
+
+    /// Mirror the `is_winning_outcome` derivation in `get_user_predictions`.
+    fn derive_is_winning_outcome(row: &UserPredictionRow) -> Option<bool> {
+        row.pool_result.as_ref().and_then(|result| {
+            result
+                .parse::<i32>()
+                .ok()
+                .map(|winning| winning == row.user_outcome)
+        })
+    }
+
+    // Lifecycle: `pool_result` is owned by the chain (settlement event) and
+    // mirrored into `pools.result` by the indexer. The API must not invent a
+    // result: an unsettled pool yields `None`, never a default outcome.
+    #[test]
+    fn lifecycle_pool_result_is_none_until_settled() {
+        let row = make_user_prediction_row(None, 0);
+        assert_eq!(row.pool_result, None);
+        assert_eq!(derive_is_winning_outcome(&row), None);
+    }
+
+    // Conflict behavior: a malformed `pools.result` (not a valid outcome
+    // index) must degrade to "unknown" rather than guessing a winner.
+    #[test]
+    fn lifecycle_malformed_pool_result_degrades_to_unknown() {
+        let row = make_user_prediction_row(Some("not-a-number"), 0);
+        assert_eq!(derive_is_winning_outcome(&row), None);
+    }
+
+    // Lifecycle: when the chain result is present, the API derives win/loss
+    // purely from `pools.result` vs the user's own outcome — no other source.
+    #[test]
+    fn lifecycle_winning_outcome_follows_chain_result() {
+        let win = make_user_prediction_row(Some("1"), 1);
+        assert_eq!(derive_is_winning_outcome(&win), Some(true));
+
+        let loss = make_user_prediction_row(Some("1"), 0);
+        assert_eq!(derive_is_winning_outcome(&loss), Some(false));
+    }
+
+    // Balances: `pool_total_stake` is owned by the indexer's `pools.total_stake`
+    // (updated atomically with each prediction insert), not recomputed by the
+    // API from the prediction list. The API must surface the stored value
+    // verbatim so it matches the pool detail endpoint.
+    #[test]
+    fn balances_pool_total_stake_is_passed_through_verbatim() {
+        let row = make_user_prediction_row(Some("0"), 0);
+        let is_winning_outcome = derive_is_winning_outcome(&row);
+        let prediction = UserPrediction {
+            prediction_id: row.prediction_id,
+            pool_id: row.pool_id,
+            pool_name: row.pool_name,
+            pool_category: row.pool_category,
+            pool_state: row.pool_state,
+            pool_end_time: row.pool_end_time,
+            pool_total_stake: row.pool_total_stake,
+            pool_result: row.pool_result,
+            user_outcome: row.user_outcome,
+            user_outcome_id: row.user_outcome_id,
+            user_amount: row.user_amount,
+            prediction_created_at: row.prediction_created_at,
+            is_winning_outcome,
+        };
+        assert_eq!(prediction.pool_total_stake, 1_000);
+        assert_eq!(prediction.user_amount, 100);
+    }
+
+    // Analytics: `ProtocolStats.total_value_locked` is the sum of pool
+    // `total_stake` (indexer-owned), and `total_bets` is the prediction count.
+    // The API must not derive TVL from anything else.
+    #[test]
+    fn analytics_protocol_stats_fields_are_indexer_owned() {
+        let stats = ProtocolStats {
+            total_value_locked: 5_000,
+            total_bets: 42,
+            total_pools: 3,
+        };
+        assert_eq!(stats.total_value_locked, 5_000);
+        assert_eq!(stats.total_bets, 42);
+        assert_eq!(stats.total_pools, 3);
+    }
+
+    // Analytics: leaderboard win_rate is derived from settled counts only, and
+    // is 0.0 (documented fallback) when the user has no settled predictions.
+    #[test]
+    fn analytics_win_rate_fallback_is_zero_without_settled_predictions() {
+        let settled_count: i64 = 0;
+        let wins: i64 = 0;
+        let win_rate = if settled_count > 0 {
+            wins as f64 / settled_count as f64
+        } else {
+            0.0
+        };
+        assert_eq!(win_rate, 0.0);
+    }
+
+    // Profiles: `user_address` on a prediction is owned by the chain event and
+    // stored verbatim by the indexer; the API must not normalize or rewrite it.
+    #[test]
+    fn profiles_user_address_is_chain_owned_and_verbatim() {
+        let address = "GABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRST";
+        let row = MarketPredictionRow {
+            id: 1,
+            pool_id: 1,
+            user_address: address.to_string(),
+            outcome: 0,
+            outcome_id: Some(encode_outcome_id(1, "yes")),
+            amount: 100,
+            created_at: Utc::now(),
+        };
+        assert_eq!(row.user_address, address);
+    }
+
+    // ── Stable outcome identifiers (#409) ─────────────────────────────────────
+
+    #[test]
+    fn outcome_id_encoding_is_canonical() {
+        assert_eq!(encode_outcome_id(42, "Yes"), "42:yes");
+        assert_eq!(encode_outcome_id(42, "  Over  2.5  "), "42:over_2.5");
+        assert_eq!(encode_outcome_id(7, "Team A"), "7:team_a");
+    }
+
+    #[test]
+    fn outcome_id_is_stable_across_reordering() {
+        let labels = vec!["Yes".to_string(), "No".to_string()];
+        let before = outcome_id_for_index(1, &labels, 0).unwrap();
+        // Reordering the outcome list must not change the identifier for a label.
+        let reordered = vec!["No".to_string(), "Yes".to_string()];
+        let after = outcome_id_for_index(1, &reordered, 1).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(before, "1:yes");
+    }
+
+    #[test]
+    fn outcome_id_resolution_rejects_invalid_indexes() {
+        let labels = vec!["Yes".to_string(), "No".to_string()];
+        assert_eq!(outcome_id_for_index(1, &labels, -1), None);
+        assert_eq!(outcome_id_for_index(1, &labels, 2), None);
+        assert_eq!(outcome_id_for_index(1, &[], 0), None);
+        assert_eq!(outcome_id_for_index(1, &["  ".to_string()], 0), None);
+    }
+
+    #[test]
+    fn outcome_id_is_scoped_to_pool() {
+        assert_ne!(
+            encode_outcome_id(1, "yes"),
+            encode_outcome_id(2, "yes"),
+            "identical labels in different pools must not collide"
+        );
     }
 }

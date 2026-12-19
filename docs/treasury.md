@@ -89,6 +89,98 @@ Subsequent fee changes do not retroactively alter the economics of already
 created pools. The snapshoted fee is read from the pool record, not from the
 current global treasury fee setting.
 
+## Per-Market Protocol Revenue Accounting
+
+Protocol fees and referral allocations are tracked per originating market so
+that revenue can be audited and reconciled against actual token movements and
+the treasury totals.
+
+### Accounting model
+
+Each market (pool) maintains its own revenue ledger, keyed by the market
+identifier, with the following components:
+
+| Component | Description |
+|---|---|
+| `gross_fee` | Total protocol fee accrued on the market, in base token units |
+| `referral_alloc` | Portion of `gross_fee` allocated to referrers for this market |
+| `net_protocol_revenue` | `gross_fee - referral_alloc`, the amount attributable to the treasury |
+| `withdrawn` | Cumulative amount already swept from this market's revenue to the treasury recipient |
+
+Invariants that must hold at all times:
+
+1. `net_protocol_revenue == gross_fee - referral_alloc` for every market.
+2. `referral_alloc <= gross_fee` for every market.
+3. `withdrawn <= net_protocol_revenue` for every market.
+4. The sum of `net_protocol_revenue` across all markets equals the treasury's
+   accrued (unwithdrawn) protocol fee total, i.e. the treasury total is always
+   the aggregate of the per-market ledgers and never diverges from them.
+5. The fee rate applied to a market is the rate snapshotted at pool creation
+   (see *Fee snapshot for existing pools*); later global fee changes do not
+   retroactively alter a market's ledger.
+
+Referral allocations are recorded at the same time as the fee they are derived
+from, so a market's ledger is append-only with respect to accrual and only
+`withdrawn` increases on treasury sweeps.
+
+### Reconciliation procedure
+
+Operators should reconcile per-market revenue against token movements and the
+treasury totals on a regular cadence (e.g. per epoch or before any treasury
+sweep). The procedure is:
+
+1. **Snapshot the per-market ledgers.** Read `gross_fee`, `referral_alloc`,
+   `net_protocol_revenue`, and `withdrawn` for every market.
+2. **Aggregate.** Sum `net_protocol_revenue` and `withdrawn` across all
+   markets. The aggregate `net_protocol_revenue - withdrawn` must equal the
+   treasury's accrued protocol fee total reported by the contract.
+3. **Reconcile against token movements.** For the token in question, compare
+   the contract's token balance delta over the reconciliation window with the
+   sum of (a) participant payouts, (b) referral payouts, and (c) treasury
+   withdrawals recorded in the window. Any unexplained delta indicates a
+   missing or duplicated ledger entry and must be investigated before the next
+   sweep.
+4. **Check invariants.** Assert invariants 1–4 above for every market. A
+   violation is a hard failure: halt treasury withdrawals until resolved.
+5. **Record evidence.** Persist the snapshot, the aggregates, and the token
+   balance delta used for the reconciliation so the result is reproducible.
+
+### Operator validation steps
+
+To validate the accounting on a local or test network (never a live network
+for routine validation):
+
+1. Build and run the contract test suite, which includes focused tests for the
+   per-market ledger invariants and reconciliation edge cases:
+
+   ```sh
+   cargo test
+   ```
+
+2. Deploy to a local Soroban network, create at least two markets with
+   different snapshotted fee rates, place and settle bets so fees and referral
+   allocations accrue, then run the reconciliation procedure above against the
+   on-chain state and the token balance.
+3. Perform a `withdraw_treasury` sweep and re-run the reconciliation; confirm
+   `withdrawn` increased by exactly the swept amount for the originating
+   markets and that the treasury aggregate decreased by the same amount.
+4. Capture the command output and the before/after snapshots as reproducible
+   validation evidence in the pull request.
+
+### Migration and compatibility considerations
+
+- Markets created before per-market accounting was introduced have no
+  per-market ledger entries. Their accrued fees are attributed to the treasury
+  aggregate only; operators must not expect per-market breakdowns for those
+  markets. No on-chain migration is performed, and existing withdrawal
+  behavior is unchanged.
+- The per-market view is additive: existing treasury totals, fee caps,
+  timelock, and withdrawal authority rules are unchanged, so clients that do
+  not read the per-market ledger continue to work.
+- Any future change to the ledger schema or to how referral allocations are
+  derived is a versioned change and requires an approved design and migration
+  plan before implementation.
+
 ## Unavailable Authority
 
 The contract does **not** implement a multi-signature scheme, a timelock,

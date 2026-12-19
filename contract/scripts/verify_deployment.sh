@@ -119,6 +119,78 @@ fi
 echo "6. Checking contract initialization status..."
 echo "   (If no errors above, contracts are likely initialized correctly)"
 
+# Test 6b: Verify capability registry version and artifact hash
+echo "6b. Verifying capability registry against expected release artifact..."
+CAPABILITY_VERSION=$($CLI contract read \
+    --id "$PREDIFI_ID" \
+    --network "$NETWORK" \
+    -- \
+    get_capability_version 2>/dev/null || echo "ERROR")
+
+if [[ "$CAPABILITY_VERSION" == "ERROR" ]]; then
+    echo "   ❌ Could not read capability registry version"
+    echo "   The deployed contract may predate the capability registry (issue #416)."
+    exit 1
+fi
+echo "   ✅ Capability registry version: $CAPABILITY_VERSION"
+
+DEPLOYED_ARTIFACT_HASH=$($CLI contract read \
+    --id "$PREDIFI_ID" \
+    --network "$NETWORK" \
+    -- \
+    get_artifact_hash 2>/dev/null || echo "ERROR")
+
+if [[ "$DEPLOYED_ARTIFACT_HASH" == "ERROR" ]]; then
+    echo "   ❌ Could not read deployed artifact hash"
+    exit 1
+fi
+echo "   ✅ Deployed artifact hash: $DEPLOYED_ARTIFACT_HASH"
+
+# Resolve expected values from the release artifact (env overrides, then manifest)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST_FILE="${CAPABILITY_MANIFEST:-$SCRIPT_DIR/../capability_manifest.json}"
+
+EXPECTED_VERSION="${EXPECTED_CAPABILITY_VERSION:-}"
+EXPECTED_HASH="${EXPECTED_ARTIFACT_HASH:-}"
+
+if [[ -z "$EXPECTED_VERSION" || -z "$EXPECTED_HASH" ]]; then
+    if [[ -f "$MANIFEST_FILE" ]]; then
+        if [[ -z "$EXPECTED_VERSION" ]]; then
+            EXPECTED_VERSION=$(grep -o '"capability_version"[[:space:]]*:[[:space:]]*"[^"]*"' "$MANIFEST_FILE" \
+                | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+        fi
+        if [[ -z "$EXPECTED_HASH" ]]; then
+            EXPECTED_HASH=$(grep -o '"artifact_hash"[[:space:]]*:[[:space:]]*"[^"]*"' "$MANIFEST_FILE" \
+                | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+        fi
+    fi
+fi
+
+if [[ -z "$EXPECTED_VERSION" || -z "$EXPECTED_HASH" ]]; then
+    echo "   ❌ Error: Expected capability version/artifact hash not provided."
+    echo "   Set EXPECTED_CAPABILITY_VERSION and EXPECTED_ARTIFACT_HASH, or provide"
+    echo "   a capability manifest at $MANIFEST_FILE."
+    exit 1
+fi
+
+if [[ "$CAPABILITY_VERSION" != "$EXPECTED_VERSION" ]]; then
+    echo "   ❌ Capability registry version mismatch!"
+    echo "      Deployed: $CAPABILITY_VERSION"
+    echo "      Expected: $EXPECTED_VERSION"
+    echo "   The deployed code does not match the expected release artifact."
+    exit 1
+fi
+
+if [[ "$DEPLOYED_ARTIFACT_HASH" != "$EXPECTED_HASH" ]]; then
+    echo "   ❌ Artifact hash mismatch!"
+    echo "      Deployed: $DEPLOYED_ARTIFACT_HASH"
+    echo "      Expected: $EXPECTED_HASH"
+    echo "   The deployed code does not match the expected release artifact."
+    exit 1
+fi
+
+echo "   ✅ Capability registry matches expected release artifact"
+
 # Test 7: Try to read a pool (should work even if no pools exist)
 echo "7. Testing pool read capability..."
 POOL_READ=$($CLI contract read \

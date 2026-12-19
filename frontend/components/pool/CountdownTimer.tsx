@@ -6,8 +6,20 @@ import { cn } from "@/lib/utils";
 export interface CountdownTimerProps {
   /** Unix timestamp (seconds) when the pool closes. */
   endTime: number;
+  /**
+   * Unix timestamp (seconds) of the claim deadline. When provided, the timer
+   * keeps counting down past `endTime` until the deadline is reached.
+   */
+  claimDeadline?: number;
+  /**
+   * Unix timestamp (seconds) of the effective claim deadline after any
+   * governance-approved outage extension. Defaults to `claimDeadline`.
+   */
+  extendedClaimDeadline?: number;
   className?: string;
   onExpire?: () => void;
+  /** Fired once when the claim deadline (including extensions) is reached. */
+  onClaimDeadlineReached?: () => void;
 }
 
 function parts(remaining: number) {
@@ -25,11 +37,34 @@ function pad(n: number) {
 
 /**
  * Live countdown to pool close. Pulses when under 1 hour remains.
+ *
+ * When a claim deadline is supplied, the timer continues past pool close and
+ * counts down to the effective claim deadline (including any outage
+ * extension). Once the deadline passes, unclaimed funds become eligible for
+ * governance-directed disposition.
  */
-export function CountdownTimer({ endTime, className, onExpire }: CountdownTimerProps) {
+export function CountdownTimer({
+  endTime,
+  claimDeadline,
+  extendedClaimDeadline,
+  className,
+  onExpire,
+  onClaimDeadlineReached,
+}: CountdownTimerProps) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  const remaining = parts(endTime - now);
+
+  const effectiveDeadline = extendedClaimDeadline ?? claimDeadline;
+  const hasClaimDeadline = typeof effectiveDeadline === "number";
+  const isExtended =
+    typeof extendedClaimDeadline === "number" &&
+    typeof claimDeadline === "number" &&
+    extendedClaimDeadline > claimDeadline;
+
+  const target = hasClaimDeadline ? effectiveDeadline : endTime;
+  const remaining = parts(target - now);
   const expired = remaining.total <= 0;
+  const poolClosed = endTime - now <= 0;
+  const claimDeadlineReached = hasClaimDeadline && expired;
 
   useEffect(() => {
     const id = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1_000);
@@ -37,35 +72,47 @@ export function CountdownTimer({ endTime, className, onExpire }: CountdownTimerP
   }, []);
 
   useEffect(() => {
-    if (expired) onExpire?.();
-  }, [expired, onExpire]);
+    if (poolClosed) onExpire?.();
+  }, [poolClosed, onExpire]);
+
+  useEffect(() => {
+    if (claimDeadlineReached) onClaimDeadlineReached?.();
+  }, [claimDeadlineReached, onClaimDeadlineReached]);
 
   if (expired) {
     return (
       <div className={cn("text-sm font-medium text-zinc-500", className)}>
-        Market closed
+        {hasClaimDeadline ? "Claim deadline passed" : "Market closed"}
       </div>
     );
   }
 
   const urgent = remaining.total < 3_600;
+  const phaseLabel = hasClaimDeadline && poolClosed ? "Claim window" : "Time remaining";
 
   return (
     <div
       className={cn(
-        "flex items-center gap-2 font-mono text-sm",
+        "flex flex-col gap-1 font-mono text-sm",
         urgent && "animate-pulse text-amber-400",
         className,
       )}
       aria-live="polite"
-      aria-label={`Time remaining ${remaining.days} days ${remaining.hours} hours ${remaining.minutes} minutes ${remaining.seconds} seconds`}
+      aria-label={`${phaseLabel} ${remaining.days} days ${remaining.hours} hours ${remaining.minutes} minutes ${remaining.seconds} seconds`}
     >
-      {remaining.days > 0 && (
-        <Unit label="d" value={remaining.days} />
+      <div className="flex items-center gap-2">
+        {remaining.days > 0 && (
+          <Unit label="d" value={remaining.days} />
+        )}
+        <Unit label="h" value={remaining.hours} />
+        <Unit label="m" value={remaining.minutes} />
+        <Unit label="s" value={remaining.seconds} />
+      </div>
+      {hasClaimDeadline && poolClosed && (
+        <span className="text-[10px] uppercase tracking-wide text-zinc-400">
+          {isExtended ? "Claim window (extended)" : "Claim window"}
+        </span>
       )}
-      <Unit label="h" value={remaining.hours} />
-      <Unit label="m" value={remaining.minutes} />
-      <Unit label="s" value={remaining.seconds} />
     </div>
   );
 }

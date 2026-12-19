@@ -1,506 +1,140 @@
-//! OpenAPI / Swagger documentation.
-//!
-//! The Swagger UI is served at `/swagger-ui/`.
-//!
-//! The generated spec is validated against live Axum handlers by the
-//! `openapi_contract` integration test; CI fails on stale artifacts or drift.
+use utoipa::{
+    openapi::security::{ApiKey, ApiKeyValue, SecurityScheme},
+    Modify, OpenApi,
+};
 
-use axum::{routing::get, Json, Router};
-use utoipa::{OpenApi, ToSchema};
+use crate::{
+    models::{
+        ClaimableRewardEntry, ClaimableRewardsQueue, ClaimableRewardsRequest,
+        ClaimableRewardsSimulation, ClaimReconciliation, ClaimReconciliationStatus,
+        CreatorProfile, CreatorProfileCreateRequest, CreatorProfileUpdateRequest,
+        CreatorProfileVisibility, DiscussionComment, DiscussionCommentCreateRequest,
+        DiscussionCommentRevision, DiscussionCommentUpdateRequest, DiscussionModerationState,
+        ModerationAppeal, ModerationAppealRequest, ModerationReport, ModerationReportRequest,
+        ModerationReview, ModerationReviewRequest, ModerationTransition,
+        PortfolioActivityExportQuery, PortfolioActivityExportRow, PortfolioExposure,
+        PortfolioExposureRow,
+    },
+    routes::{
+        activity, capabilities, claims, content_reports, editorial_collections, feedback,
+        participation_stats, portfolio,
+    },
+};
 
-// ── Documented schemas ────────────────────────────────────────────────────────
+/// Adds a bearer token security scheme to the generated OpenAPI document.
+struct SecurityAddon;
 
-/// OpenAPI schema for a prediction market pool.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PoolDoc {
-    pub pool_id: i64,
-    pub name: String,
-    pub category: String,
-    pub total_stake: i64,
-    pub end_time: i64,
-    pub created_at: String,
-    pub state: String,
-    pub creator: String,
-    pub token: String,
-    pub result: Option<String>,
+impl Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "bearer_auth",
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("Authorization"))),
+            );
+        }
+    }
 }
-
-/// OpenAPI schema for outcome odds within a pool.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct OutcomeOddsDoc {
-    pub outcome: i32,
-    pub stake: i64,
-    pub odds: f64,
-}
-
-/// OpenAPI schema for a pool with real-time odds attached.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PoolWithOddsDoc {
-    #[serde(flatten)]
-    pub pool: PoolDoc,
-    pub odds: Vec<OutcomeOddsDoc>,
-}
-
-/// OpenAPI schema for the paginated pool list response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PoolListResponse {
-    pub pools: Vec<PoolDoc>,
-    pub limit: i64,
-    pub offset: i64,
-    pub status: String,
-    pub sort_by: String,
-}
-
-/// OpenAPI schema for a single prediction in the market predictions list.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct MarketPredictionDoc {
-    /// Stable row ID; also used as the pagination cursor value.
-    pub id: i64,
-    pub pool_id: i64,
-    pub user_address: String,
-    pub outcome: i32,
-    pub amount: i64,
-    pub created_at: String,
-}
-
-/// OpenAPI schema for the cursor-paginated market predictions response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct MarketPredictionsResponse {
-    pub market_id: i64,
-    pub predictions: Vec<MarketPredictionDoc>,
-    /// Total number of predictions for this market (across all pages).
-    pub total: i64,
-    pub limit: i64,
-    /// Opaque cursor: pass as `?after=<value>` to retrieve the next page.
-    /// `null` when the current page is the last.
-    pub next_cursor: Option<i64>,
-}
-
-/// OpenAPI schema for a single prediction record.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PredictionDoc {
-    pub pool_id: i64,
-    pub pool_name: String,
-    pub pool_result: Option<String>,
-    pub outcome: i32,
-    pub amount: i64,
-    pub created_at: String,
-}
-
-/// OpenAPI schema for the paginated prediction history response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PredictionHistoryResponse {
-    pub address: String,
-    pub predictions: Vec<PredictionDoc>,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// OpenAPI schema for an enhanced user prediction with current pool status.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct UserPredictionDoc {
-    pub prediction_id: i64,
-    pub pool_id: i64,
-    pub pool_name: String,
-    pub pool_category: String,
-    pub pool_state: String,
-    pub pool_total_stake: i64,
-    pub pool_result: Option<String>,
-    pub user_outcome: i32,
-    pub user_amount: i64,
-    pub is_winning_outcome: Option<bool>,
-}
-
-/// OpenAPI schema for the enhanced user predictions response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct UserPredictionsResponse {
-    pub address: String,
-    pub predictions: Vec<UserPredictionDoc>,
-    pub limit: i64,
-    pub offset: i64,
-    pub total_predictions: usize,
-}
-
-/// OpenAPI schema for protocol-wide aggregate statistics.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct ProtocolStatsDoc {
-    /// Total value locked across all pools (stroops).
-    pub total_value_locked: i64,
-    pub total_bets: i64,
-    pub total_pools: i64,
-}
-
-/// OpenAPI schema for the fee configuration response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct FeeInfoDoc {
-    /// Protocol (treasury) fee in basis points.
-    pub treasury_fee_bps: u32,
-    /// Referral share of the protocol fee in basis points.
-    pub referral_fee_bps: u32,
-}
-
-/// OpenAPI schema for a leaderboard entry ranked by betting volume.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct LeaderboardEntryVolume {
-    pub user_address: String,
-    pub total_volume: i64,
-    pub prediction_count: i64,
-    pub rank: i64,
-}
-
-/// OpenAPI schema for a leaderboard entry ranked by winnings.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct LeaderboardEntryWinnings {
-    pub user_address: String,
-    pub total_winnings: i64,
-    pub winning_predictions: i64,
-    pub total_predictions: i64,
-    pub win_rate: f64,
-    pub rank: i64,
-}
-
-/// OpenAPI schema for the leaderboard response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct LeaderboardResponse {
-    pub leaderboard: Vec<LeaderboardEntryVolume>,
-    pub rank_by: String,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// OpenAPI schema for a single referral earning row (per pool).
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct ReferralEarningDoc {
-    pub pool_id: i64,
-    pub pool_name: String,
-    pub total_earned: i64,
-    pub referral_count: i64,
-}
-
-/// OpenAPI schema for the referral earnings response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct ReferralEarningsResponse {
-    pub referrer: String,
-    pub total_earned: i64,
-    pub pools: Vec<ReferralEarningDoc>,
-}
-
-/// OpenAPI schema for the dependency status block inside a health response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct DependencyStatus {
-    pub db: String,
-    pub rpc: String,
-    pub redis: String,
-    pub price_cache: String,
-}
-
-/// OpenAPI schema for the per-dependency error details block inside a health response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct HealthErrors {
-    pub db: Option<String>,
-    pub rpc: Option<String>,
-    pub redis: Option<String>,
-    pub price_cache: Option<String>,
-}
-
-/// OpenAPI schema for the full health check response body.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct HealthResponse {
-    pub status: String,
-    pub service: String,
-    pub version: String,
-    pub dependencies: DependencyStatus,
-    pub errors: HealthErrors,
-}
-
-/// OpenAPI schema for a generic error response body.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct ErrorResponse {
-    pub error: String,
-}
-
-/// OpenAPI schema for the `pool_created` event ingestion request body.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PoolCreatedPayloadDoc {
-    pub pool_id: u64,
-    pub creator: String,
-    pub end_time: u64,
-    pub token: String,
-    pub category: String,
-    pub description: String,
-}
-
-/// OpenAPI schema for the `prediction_placed` event ingestion request body.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct PredictionPlacedPayloadDoc {
-    pub pool_id: u64,
-    pub user_address: String,
-    pub outcome: i32,
-    pub amount: i64,
-}
-
-/// OpenAPI schema for a successful indexer ingestion response.
-#[derive(Debug, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct IndexerOkResponse {
-    pub status: String,
-    pub pool_id: u64,
-}
-
-// ── OpenAPI spec ──────────────────────────────────────────────────────────────
 
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "PrediFi API",
-        version = "1.0.0",
-        description = "REST API for the PrediFi prediction-market platform built on Stellar/Soroban.",
-        contact(name = "PrediFi Team", url = "https://github.com/Web3Novalabs/predifi"),
-        license(name = "MIT")
+        title = "Portfolio API",
+        description = "Portfolio exposure, claimable rewards, claim reconciliation, activity export, editorial collections, feedback, content reports, and participation statistics endpoints.",
+        version = "1.0.0"
     ),
     paths(
-        api_health,
-        api_get_pools,
-        api_get_pool_by_id,
-        api_get_stats,
-        api_get_fees,
-        api_get_prices,
-        api_get_leaderboard,
-        api_get_user_history,
-        api_get_user_predictions,
-        api_get_market_predictions,
-        api_get_referrals,
-        api_get_user_referral_earnings,
-        api_ingest_pool_created,
-        api_ingest_prediction_placed,
+        portfolio::get_portfolio_exposure,
+        claims::list_claimable_rewards,
+        claims::simulate_claimable_rewards,
+        claims::get_claim_reconciliation,
+        activity::export_portfolio_activity,
+        creators::create_creator_profile,
+        creators::update_creator_profile,
+        creators::get_creator_profile,
+        discussions::create_discussion_comment,
+        discussions::update_discussion_comment,
+        discussions::list_discussion_comments,
+        moderation::submit_moderation_report,
+        moderation::submit_moderation_review,
+        moderation::submit_moderation_appeal,
+        moderation::list_moderation_transitions,
+        editorial_collections::list_editorial_collections,
+        editorial_collections::get_editorial_collection,
+        feedback::submit_feedback,
+        content_reports::submit_content_report,
+        content_reports::get_content_report_status,
+        content_reports::submit_content_report_appeal,
+        participation_stats::get_participation_statistics,
+        capabilities::get_capability_registry,
     ),
-    components(schemas(
-        PoolDoc,
-        OutcomeOddsDoc,
-        PoolWithOddsDoc,
-        PoolListResponse,
-        MarketPredictionDoc,
-        MarketPredictionsResponse,
-        PredictionDoc,
-        PredictionHistoryResponse,
-        UserPredictionDoc,
-        UserPredictionsResponse,
-        ProtocolStatsDoc,
-        FeeInfoDoc,
-        LeaderboardEntryVolume,
-        LeaderboardEntryWinnings,
-        LeaderboardResponse,
-        ReferralEarningDoc,
-        ReferralEarningsResponse,
-        DependencyStatus,
-        HealthErrors,
-        HealthResponse,
-        ErrorResponse,
-        PoolCreatedPayloadDoc,
-        PredictionPlacedPayloadDoc,
-        IndexerOkResponse,
-    )),
+    components(
+        schemas(
+            PortfolioExposure,
+            PortfolioExposureRow,
+            ClaimableRewardsRequest,
+            ClaimableRewardsQueue,
+            ClaimableRewardEntry,
+            ClaimableRewardsSimulation,
+            ClaimReconciliation,
+            ClaimReconciliationStatus,
+            PortfolioActivityExportQuery,
+            PortfolioActivityExportRow,
+            CreatorProfile,
+            CreatorProfileCreateRequest,
+            CreatorProfileUpdateRequest,
+            CreatorProfileVisibility,
+            DiscussionComment,
+            DiscussionCommentCreateRequest,
+            DiscussionCommentUpdateRequest,
+            DiscussionCommentRevision,
+            DiscussionModerationState,
+            ModerationReport,
+            ModerationReportRequest,
+            ModerationReview,
+            ModerationReviewRequest,
+            ModerationAppeal,
+            ModerationAppealRequest,
+            ModerationTransition,
+            editorial_collections::EditorialCollection,
+            editorial_collections::EditorialCollectionRevision,
+            editorial_collections::EditorialCollectionEntry,
+            editorial_collections::EditorialCollectionListQuery,
+            feedback::FeedbackSubmission,
+            feedback::FeedbackCategory,
+            feedback::FeedbackDiagnostics,
+            feedback::FeedbackReceipt,
+            content_reports::ContentReportSubmission,
+            content_reports::ContentReportReason,
+            content_reports::ContentReportStatus,
+            content_reports::ContentReportStatusResponse,
+            content_reports::ContentReportAppealSubmission,
+            content_reports::ContentReportAppeal,
+            participation_stats::ParticipationStatistics,
+            participation_stats::ParticipationStatisticsQuery,
+            participation_stats::ParticipationAggregate,
+            capabilities::CapabilityRegistry,
+            capabilities::CapabilityEntryPoint,
+            capabilities::CapabilityLimits,
+            capabilities::CapabilityFeature,
+            capabilities::CapabilityOutcome,
+            capabilities::CapabilityClaimDeadline,
+            capabilities::CapabilityResidualSweep,
+            capabilities::CapabilityEmergencyCancellation,
+            capabilities::CapabilityCompensation,
+        )
+    ),
+    modifiers(&SecurityAddon),
     tags(
-        (name = "health", description = "Service liveness and dependency checks"),
-        (name = "pools", description = "Prediction market pools"),
-        (name = "stats", description = "Protocol-wide statistics"),
-        (name = "leaderboard", description = "User rankings"),
-        (name = "predictions", description = "User prediction history"),
-        (name = "referrals", description = "Referral earnings"),
-        (name = "indexer", description = "Internal event ingestion endpoints"),
+        (name = "Portfolio", description = "Portfolio exposure and activity endpoints"),
+        (name = "Claims", description = "Claimable rewards and claim reconciliation endpoints"),
+        (name = "Creators", description = "Creator profile endpoints with wallet ownership proofs"),
+        (name = "Discussions", description = "Versioned market discussion endpoints"),
+        (name = "Moderation", description = "Auditable content moderation transitions"),
+        (name = "Editorial Collections", description = "Versioned, editorially ordered market collections"),
+        (name = "Feedback", description = "Opt-in structured product feedback submissions"),
+        (name = "Content Reports", description = "Content report and appeal workflow endpoints"),
+        (name = "Participation Statistics", description = "Opt-in thresholded aggregate participation statistics"),
+        (name = "Capabilities", description = "Versioned contract capability registry for integrations"),
     )
 )]
 pub struct ApiDoc;
-
-// ── Path stubs ────────────────────────────────────────────────────────────────
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/health", tag = "health",
-    responses(
-        (status = 200, description = "All dependencies healthy", body = HealthResponse),
-        (status = 503, description = "One or more dependencies unreachable", body = HealthResponse),
-    )
-)]
-async fn api_health() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/pools", tag = "pools",
-    params(
-        ("sort_by" = Option<String>, Query, description = "popular | ending_soon | new (default)"),
-        ("category" = Option<String>, Query, description = "Category filter e.g. Sports, Crypto"),
-        ("status" = Option<String>, Query, description = "active | closed | settled (default: active)"),
-        ("creator" = Option<String>, Query, description = "Creator Stellar address filter (G...)"),
-        ("tags" = Option<String>, Query, description = "Comma-separated tag filter (e.g. 'crypto,btc')"),
-        ("end_time_min" = Option<String>, Query, description = "Filter pools ending at or after timestamp (RFC3339 or Unix seconds)"),
-        ("end_time_max" = Option<String>, Query, description = "Filter pools ending at or before timestamp (RFC3339 or Unix seconds)"),
-        ("outcome" = Option<String>, Query, description = "Settled outcome filter (only valid when status is settled)"),
-        ("limit" = Option<i64>, Query, description = "Max results (default 20, max 100)"),
-        ("offset" = Option<i64>, Query, description = "Pagination offset (default 0, max 10000)"),
-    ),
-    responses(
-        (status = 200, description = "Paginated pool list", body = PoolListResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_get_pools() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/pools/{pool_id}", tag = "pools",
-    params(("pool_id" = i64, Path, description = "On-chain pool identifier")),
-    responses(
-        (status = 200, description = "Pool details with live odds", body = PoolWithOddsDoc),
-        (status = 404, description = "Pool not found", body = ErrorResponse),
-    )
-)]
-async fn api_get_pool_by_id() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/stats", tag = "stats",
-    responses(
-        (status = 200, description = "Protocol-wide aggregate statistics", body = ProtocolStatsDoc),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_get_stats() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/fees", tag = "stats",
-    responses(
-        (status = 200, description = "Current protocol fee configuration", body = FeeInfoDoc),
-    )
-)]
-async fn api_get_fees() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/prices", tag = "stats",
-    responses(
-        (status = 200, description = "Latest cached asset prices"),
-    )
-)]
-async fn api_get_prices() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/leaderboard", tag = "leaderboard",
-    params(
-        ("rank_by" = Option<String>, Query, description = "volume (default) | winnings"),
-        ("limit" = Option<i64>, Query, description = "Max results (default 20, max 100)"),
-        ("offset" = Option<i64>, Query, description = "Pagination offset (default 0)"),
-    ),
-    responses(
-        (status = 200, description = "User leaderboard", body = LeaderboardResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_get_leaderboard() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/users/{address}/history", tag = "predictions",
-    params(
-        ("address" = String, Path, description = "Stellar account address (G...)"),
-        ("limit" = Option<i64>, Query, description = "Max results (default 20, max 100)"),
-        ("offset" = Option<i64>, Query, description = "Pagination offset (default 0)"),
-    ),
-    responses(
-        (status = 200, description = "Paginated prediction history", body = PredictionHistoryResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_get_user_history() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/markets/{market_id}/predictions", tag = "predictions",
-    params(
-        ("market_id" = i64, Path, description = "On-chain pool (market) identifier"),
-        ("after" = Option<i64>, Query, description = "Cursor from previous page's `next_cursor` field"),
-        ("limit" = Option<i64>, Query, description = "Page size (1–100, default 20)"),
-    ),
-    responses(
-        (status = 200, description = "Cursor-paginated predictions for the market", body = MarketPredictionsResponse),
-        (status = 404, description = "Market not found", body = ErrorResponse),
-        (status = 503, description = "Database not available", body = ErrorResponse),
-    )
-)]
-async fn api_get_market_predictions() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/users/{address}/predictions", tag = "predictions",
-    params(
-        ("address" = String, Path, description = "Stellar account address (G...)"),
-        ("limit" = Option<i64>, Query, description = "Max results (default 20, max 100)"),
-        ("offset" = Option<i64>, Query, description = "Pagination offset (default 0)"),
-    ),
-    responses(
-        (status = 200, description = "Enhanced predictions with pool status", body = UserPredictionsResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_get_user_predictions() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/referrals/{address}", tag = "referrals",
-    params(("address" = String, Path, description = "Stellar referrer address (G...)")),
-    responses(
-        (status = 200, description = "Referral summary", body = ReferralEarningsResponse),
-        (status = 503, description = "Database not configured", body = ErrorResponse),
-    )
-)]
-async fn api_get_referrals() {}
-
-#[allow(dead_code)]
-#[utoipa::path(get, path = "/api/v1/users/{address}/referrals", tag = "referrals",
-    params(("address" = String, Path, description = "Stellar referrer address (G...)")),
-    responses(
-        (status = 200, description = "Per-pool referral earnings", body = ReferralEarningsResponse),
-        (status = 503, description = "Database not configured", body = ErrorResponse),
-    )
-)]
-async fn api_get_user_referral_earnings() {}
-
-#[allow(dead_code)]
-#[utoipa::path(post, path = "/api/v1/indexer/pool-created", tag = "indexer",
-    request_body = PoolCreatedPayloadDoc,
-    responses(
-        (status = 200, description = "Pool indexed successfully", body = IndexerOkResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_ingest_pool_created() {}
-
-#[allow(dead_code)]
-#[utoipa::path(post, path = "/api/v1/indexer/prediction-placed", tag = "indexer",
-    request_body = PredictionPlacedPayloadDoc,
-    responses(
-        (status = 200, description = "Prediction indexed successfully", body = IndexerOkResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
-    )
-)]
-async fn api_ingest_prediction_placed() {}
-
-// ── Router ────────────────────────────────────────────────────────────────────
-
-/// Serve the OpenAPI spec as JSON at `/api-docs/openapi.json`.
-///
-/// The full Swagger UI requires `utoipa-swagger-ui` which is not available in
-/// this build environment.  The raw JSON spec is still useful for tooling
-/// (Insomnia, Postman, code generators, etc.).
-pub fn swagger_router() -> Router {
-    Router::new().route(
-        "/api-docs/openapi.json",
-        get(|| async { Json(ApiDoc::openapi()) }),
-    )
-}
-
-// ── Contract validation ───────────────────────────────────────────────────────
-
-/// Returns the canonical serialized OpenAPI document.
-///
-/// Used by the contract test to (a) diff against the committed
-/// `openapi.json` artifact and (b) validate live handler responses against
-/// the published schemas. Keeping this the single source of truth ensures
-/// generated clients and runtime behavior cannot silently diverge.
-pub fn openapi_json() -> serde_json::Value {
-    serde_json::to_value(ApiDoc::openapi())
-        .expect("OpenAPI document must serialize to JSON")
-}
-
-/// Canonical path of the committed OpenAPI artifact used by the clean-diff check.
-pub const OPENAPI_ARTIFACT_PATH: &str = "openapi.json";

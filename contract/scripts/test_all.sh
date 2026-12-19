@@ -24,6 +24,21 @@ CRATES=(
   "contracts/predifi-contract"
 )
 
+# Focused test modules that must always run as part of standard validation.
+# Each entry is "<crate relative path>::<test module / filter>".
+# These cover the protocol invariants introduced for:
+#   #409 stable semantic outcome identifiers
+#   #410 claim expiry and unclaimed-funds disposition
+#   #414 emergency cancellation compensation & escrow conservation
+#   #416 contract capability registry
+REQUIRED_TEST_FILTERS=(
+  "contracts/predifi-contract::outcome_identity"
+  "contracts/predifi-contract::claim_expiry"
+  "contracts/predifi-contract::emergency_cancel"
+  "contracts/predifi-contract::capability_registry"
+  "contracts/predifi-contract::conservation"
+)
+
 PASS=()
 FAIL=()
 
@@ -47,6 +62,30 @@ for crate in "${CRATES[@]}"; do
   else
     FAIL+=("${crate_name}")
     echo "❌  ${crate_name} FAILED"
+  fi
+
+  echo ""
+done
+
+# ── Required focused test modules ────────────────────────────────────────────
+echo "──────────────────────────────────────────────"
+echo "  Required protocol test modules"
+echo "──────────────────────────────────────────────"
+
+for entry in "${REQUIRED_TEST_FILTERS[@]}"; do
+  crate="${entry%%::*}"
+  filter="${entry##*::}"
+  crate_path="${WORKSPACE_ROOT}/${crate}"
+  crate_name="$(basename "${crate}")"
+  label="${crate_name}::${filter}"
+
+  echo "  ▶  ${label}"
+
+  if cargo test --manifest-path "${crate_path}/Cargo.toml" "${filter}" 2>&1; then
+    echo "  ✅  ${label} PASSED"
+  else
+    FAIL+=("${label}")
+    echo "  ❌  ${label} FAILED"
   fi
 
   echo ""

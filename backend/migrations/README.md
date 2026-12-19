@@ -28,7 +28,29 @@ When adding a new migration, use the **next unused integer**, run
 `sqlx migrate add <description>` (or create the file by hand) inside this
 directory, and never reuse or renumber a prefix that already exists — see
 [Duplicate prefixes](#duplicate-004-and-009-prefixes-do-not-rename) below.
-The next available prefix is **`012_`**.
+The next available prefix after `021_market_proposals.sql`
+is **`022_`**.
+
+## Rollback-safe sequencing (required for new migrations)
+
+Every migration after `013` must follow the
+[expand–migrate–contract policy](../../docs/migrations/expand-migrate-contract.md)
+so the previous application release keeps working after the migration runs.
+Start each new file with:
+
+```sql
+-- migration-phase: expand
+-- compatible-app-versions: previous and current release; <why>
+```
+
+(`migration-phase` is one of `expand`, `migrate`, or `contract`.)
+
+Drops, renames, type changes, `SET NOT NULL`, and data deletion are only
+allowed in a `contract` migration that names its expand
+(`-- contracts: <file>.sql`, already merged) and an approved recovery plan
+(`-- recovery-plan: docs/migrations/recovery/<file>.md`). CI
+(`.github/workflows/migration-safety.yml`) enforces this and tests that the
+previous release's SQL still prepares against the new schema.
 
 ## Applying migrations locally
 
@@ -84,8 +106,11 @@ For full deployment guidelines, rollback SQL scripts, and interrupted migration 
 | `010_tags_claims_notifications.sql` | Multi-tag support on pools, claim tracking, and a notification system. | `AccessExclusive` / `Share` | `IndexBuild` | **Yes** |
 | `011_align_market_filter_indexes.sql` | Composite and partial indexes on `pools` for predictable status, time, creator, and outcome query plans. | `Share` | `IndexBuild` | **Yes** |
 | `011_create_listener_checkpoints.sql` | Dedicated listener checkpoints table and app_state compatibility table for atomic cursor persistence. | `AccessExclusive` | `MetadataOnly` | **Yes** |
+| `019_notification_inbox_preferences_push.sql` | Versioned wallet preferences, encrypted browser push subscriptions, cursor inbox index, and separated transactional outboxes. | `Share` | `DataBackfill` | **Yes** |
+| `020_governed_category_taxonomy.sql` | Stable category/alias registry and additive `pools.category_id` backfill for historic category labels. | `Share` | `MetadataOnly` / `DataBackfill` | **Yes** |
+| `021_market_proposals.sql` | Stores market proposal draft metadata used for bounded duplicate detection and distinction notes. | `Share` | `MetadataOnly` | **Yes** |
 
-All 13 files above exist in this directory today.
+The entries above document the migrations applicable to these schema areas.
 
 ## Duplicate 004 and 009 prefixes (do not rename)
 
@@ -139,7 +164,8 @@ databases that already ran it — hence this issue being documentation-only.
 **Convention going forward:** always use the next unused integer prefix, and
 double-check this table (or `ls backend/migrations/`) before naming a new
 migration file so prefixes are never reused again. The next migration should
-be named `012_<description>.sql`.
+be named `016_<description>.sql` (`015_market_prediction_cursor_index.sql` is
+reserved for the market prediction keyset index).
 
 ## Upgrade compatibility matrix
 

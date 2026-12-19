@@ -25,6 +25,57 @@ export const STELLAR_DECIMALS = 7;
 /** Highest decimal precision this module will convert exactly. */
 export const MAX_SUPPORTED_DECIMALS = 18;
 
+/**
+ * Fallback precision used for display when token metadata is missing or
+ * unusable. Matches Stellar's native stroop precision so XLM and SAC assets
+ * render correctly even without discovered metadata.
+ */
+export const FALLBACK_DECIMALS = STELLAR_DECIMALS;
+
+/**
+ * How token decimals metadata was resolved for a display/parse boundary.
+ *
+ *  - `"metadata"`: the discovered value was valid and within bounds.
+ *  - `"missing"`: no metadata was supplied; {@link FALLBACK_DECIMALS} is used.
+ *  - `"unsupported"`: metadata was present but invalid or out of bounds;
+ *    {@link FALLBACK_DECIMALS} is used and callers should surface a warning.
+ */
+export type ResolvedDecimalsSource = "metadata" | "missing" | "unsupported";
+
+/** Result of {@link resolveTokenDecimals}. */
+export interface ResolvedTokenDecimals {
+  /** Bounded precision safe to pass to parse/format helpers. */
+  decimals: number;
+  /** Where the precision came from. */
+  source: ResolvedDecimalsSource;
+  /** True when the discovered metadata could not be used as-is. */
+  degraded: boolean;
+}
+
+/**
+ * Resolve discovered token decimals metadata into a bounded precision value.
+ *
+ * Never throws: missing, non-integer, negative, or above
+ * {@link MAX_SUPPORTED_DECIMALS} metadata degrades to
+ * {@link FALLBACK_DECIMALS} so display never breaks. Settlement is unaffected
+ * because amounts are always submitted as integer base units.
+ */
+export function resolveTokenDecimals(
+  discovered: number | null | undefined,
+): ResolvedTokenDecimals {
+  if (discovered === null || discovered === undefined) {
+    return { decimals: FALLBACK_DECIMALS, source: "missing", degraded: true };
+  }
+  if (
+    !Number.isInteger(discovered) ||
+    discovered < 0 ||
+    discovered > MAX_SUPPORTED_DECIMALS
+  ) {
+    return { decimals: FALLBACK_DECIMALS, source: "unsupported", degraded: true };
+  }
+  return { decimals: discovered, source: "metadata", degraded: false };
+}
+
 /** Maximum value of a signed 128-bit integer, the contract's amount type. */
 export const I128_MAX = (1n << 127n) - 1n;
 
@@ -167,6 +218,45 @@ export function formatBaseUnits(
   return fractionStr === ""
     ? `${sign}${whole.toString()}`
     : `${sign}${whole.toString()}.${fractionStr}`;
+}
+
+/**
+ * Format base units for display using discovered token decimals metadata.
+ *
+ * Metadata is bounded via {@link resolveTokenDecimals}; missing or unsupported
+ * values fall back to {@link FALLBACK_DECIMALS} instead of throwing. This is a
+ * display-only helper: it never changes the integer base units used for
+ * settlement.
+ *
+ * @example
+ *   formatTokenAmount(12345678n, 6)   // "12.345678"
+ *   formatTokenAmount(12345678n, null) // "1.2345678" (fallback)
+ *   formatTokenAmount(12345678n, 99)  // "1.2345678" (unsupported → fallback)
+ */
+export function formatTokenAmount(
+  baseUnits: bigint,
+  discoveredDecimals: number | null | undefined,
+  options: Omit<FormatAmountOptions, "decimals"> = {},
+): string {
+  const { decimals } = resolveTokenDecimals(discoveredDecimals);
+  return formatBaseUnits(baseUnits, { ...options, decimals });
+}
+
+/**
+ * Parse a user-entered amount using discovered token decimals metadata.
+ *
+ * Metadata is bounded via {@link resolveTokenDecimals}; missing or unsupported
+ * values fall back to {@link FALLBACK_DECIMALS}. The returned `decimals` is the
+ * precision actually applied, so callers can detect a degraded boundary and
+ * warn the user. The result is always exact integer base units.
+ */
+export function parseTokenAmountToBaseUnits(
+  input: string,
+  discoveredDecimals: number | null | undefined,
+  options: Omit<ParseAmountOptions, "decimals"> = {},
+): AmountParseResult {
+  const { decimals } = resolveTokenDecimals(discoveredDecimals);
+  return parseAmountToBaseUnits(input, { ...options, decimals });
 }
 
 /**
