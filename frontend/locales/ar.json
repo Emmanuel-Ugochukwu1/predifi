@@ -1,0 +1,114 @@
+{
+  "$schema": "./schema.json",
+  "meta": {
+    "locale": "ar",
+    "name": "العربية",
+    "direction": "rtl",
+    "version": "1.0.0",
+    "policy": "./LOCALE_POLICY.md"
+  },
+  "common": {
+    "appName": "Marketplace",
+    "loading": "جارٍ التحميل…",
+    "retry": "إعادة المحاولة",
+    "cancel": "إلغاء",
+    "confirm": "تأكيد",
+    "close": "إغلاق",
+    "error": {
+      "generic": "حدث خطأ ما. يرجى المحاولة مرة أخرى.",
+      "network": "خطأ في الشبكة. تحقق من اتصالك وأعد المحاولة.",
+      "notFound": "تعذر العثور على العنصر المطلوب."
+    }
+  },
+  "market": {
+    "title": "الأسواق",
+    "empty": "لا تتوفر أسواق.",
+    "lifecycle": {
+      "draft": "مسودة",
+      "open": "مفتوح",
+      "closed": "مغلق",
+      "settled": "مُسوَّى",
+      "cancelled": "ملغى",
+      "disputed": "متنازع عليه"
+    },
+    "status": {
+      "active": "نشط",
+      "paused": "متوقف",
+      "resolved": "محسوم"
+    },
+    "outcome": {
+      "yes": "نعم",
+      "no": "لا",
+      "undetermined": "غير محدد"
+    },
+    "count": {
+      "one": "سوق واحد",
+      "other": "{count} أسواق"
+    },
+    "closesIn": {
+      "one": "يُغلق خلال يوم واحد",
+      "other": "يُغلق خلال {count} أيام"
+    }
+  },
+  "transaction": {
+    "title": "المعاملات",
+    "empty": "لا توجد معاملات حتى الآن.",
+    "lifecycle": {
+      "pending": "معلّقة",
+      "confirmed": "مؤكدة",
+      "failed": "فاشلة",
+      "reverted": "مُعادة",
+      "expired": "منتهية الصلاحية"
+    },
+    "type": {
+      "buy": "شراء",
+      "sell": "بيع",
+      "transfer": "تحويل",
+      "claim": "مطالبة"
+    },
+    "amount": {
+      "one": "معاملة واحدة",
+      "other": "{count} معاملات"
+    },
+    "confirmations": {
+      "one": "تأكيد واحد",
+      "other": "{count} تأكيدات"
+    },
+    "summary": "{type} {amount} على {market}",
+    "fee": "الرسوم: {amount}",
+    "total": "الإجمالي: {amount}"
+  },
+  "validation": {
+    "required": "هذا الحقل مطلوب.",
+    "invalidAmount": "أدخل مبلغًا صالحًا.",
+    "invalidAddress": "أدخل عنوانًا صالحًا.",
+    "minLength": {
+      "one": "يجب أن يتضمن حرفًا واحدًا على الأقل.",
+      "other": "يجب أن يتضمن {count} أحرف على الأقل."
+    },
+    "maxLength": {
+      "one": "يجب ألا يتجاوز حرفًا واحدًا.",
+      "other": "يجب ألا يتجاوز {count} أحرف."
+    }
+  },
+  "time": {
+    "relative": {
+      "secondsAgo": {
+        "one": "منذ ثانية واحدة",
+        "other": "منذ {count} ثوانٍ"
+      },
+      "minutesAgo": {
+        "one": "منذ دقيقة واحدة",
+        "other": "منذ {count} دقائق"
+      },
+      "hoursAgo": {
+        "one": "منذ ساعة واحدة",
+        "other": "منذ {count} ساعات"
+      },
+      "daysAgo": {
+        "one": "منذ يوم واحد",
+        "other": "منذ {count} أيام"
+      }
+    }
+  }
+}

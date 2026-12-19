@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { DM_Mono } from "next/font/google";
+import { getDirection } from "@/lib/rtl";
 import "./globals.css";
 import { SWRProvider } from "@/components/providers/SWRProvider";
 import { NetworkGuardProvider } from "@/components/providers/NetworkGuardProvider";
@@ -74,8 +75,12 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const nonce = (await headers()).get("x-nonce") ?? undefined;
+  // Read the locale the middleware or a cookie resolved for this request.
+  // Falls back to "en" (LTR) so the default experience is unchanged.
+  const locale = (await headers()).get("x-locale") ?? "en";
+  const dir = getDirection(locale);
   return (
-    <html lang="en">
+    <html lang={locale} dir={dir}>
       <head>
         {/* Preload critical hero images to improve LCP */}
         <link rel="preload" as="image" href="/swirl-pattern.webp" />
